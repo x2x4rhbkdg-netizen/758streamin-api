@@ -729,7 +729,8 @@ router.post('/device/activate-playlist', async (req, res) => {
     const mode = device.status === 'active' && device.activation_mode !== 'playlist' ? 'provider' : 'playlist';
     await connection.execute(`INSERT INTO device_access (device_id, activation_mode, updated_at)
       VALUES (?, ?, NOW()) ON DUPLICATE KEY UPDATE activation_mode=VALUES(activation_mode), updated_at=NOW()`, [device.id, mode]);
-    await connection.execute(`UPDATE devices SET status='active', last_seen_at=NOW(), updated_at=NOW() WHERE id=?`, [device.id]);
+    await connection.execute(`UPDATE devices SET original_activated_at=CASE WHEN status='pending' THEN COALESCE(original_activated_at, NOW()) ELSE original_activated_at END,
+      status='active', last_seen_at=NOW(), updated_at=NOW() WHERE id=?`, [device.id]);
     await connection.commit();
     const access_token = jwt.sign({ device_id: device.id, device_code: device.device_code, max_streams: 1, playlist_only: true },
       env.JWT_SECRET, { expiresIn: '12h' });

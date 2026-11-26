@@ -12,7 +12,7 @@ function canEditDevice(admin, device) {
 }
 async function assertUnusedPending(connection, target, source) {
   if (target.status !== 'pending' || (target.reseller_admin_id != null && String(target.reseller_admin_id) !== String(source.reseller_admin_id)) ||
-      ['customer_name', 'customer_phone', 'plan_name', 'trial_expires_at', 'whmcs_client_id', 'whmcs_service_id', 'whmcs_account_number',
+      ['customer_name', 'customer_phone', 'plan_name', 'trial_expires_at', 'original_activated_at', 'whmcs_client_id', 'whmcs_service_id', 'whmcs_account_number',
         'whmcs_billing_status', 'whmcs_next_due_date', 'whmcs_last_sync_at'].some(key => target[key])) {
     throw fail('That code belongs to a configured device. Choose a fresh pending device code.', 409);
   }

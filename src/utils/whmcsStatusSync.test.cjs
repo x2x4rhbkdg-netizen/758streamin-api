@@ -64,9 +64,9 @@ test('workers share a durable due slot; verified services clear local trials but
     assert.match(sql, /whmcs_service_id IN \(\?\)/);
     assert.match(sql, /status IN \('active', 'suspended'\)/);
     assert.match(sql, /whmcs_billing_status <=>/);
-    assert.match(sql, /trial_expires_at=CASE WHEN whmcs_service_id IN \(3974, 3975\) THEN COALESCE\(trial_expires_at, DATE_ADD\(created_at, INTERVAL 30 DAY\)\) ELSE NULL END/);
+    assert.match(sql, /trial_expires_at=CASE WHEN whmcs_service_id IN \(3974, 3975\) THEN COALESCE\(trial_expires_at, DATE_ADD\(COALESCE\(original_activated_at, created_at\), INTERVAL 30 DAY\)\) ELSE NULL END/);
     assert.match(sql, /whmcs_service_id NOT IN \(3974, 3975\) AND trial_expires_at IS NOT NULL/);
-    assert.match(sql, /whmcs_service_id IN \(3974, 3975\) AND trial_expires_at IS NULL AND created_at IS NOT NULL/);
+    assert.match(sql, /whmcs_service_id IN \(3974, 3975\) AND trial_expires_at IS NULL AND COALESCE\(original_activated_at, created_at\) IS NOT NULL/);
     assert.doesNotMatch(sql.replaceAll('trial_expires_at', ''), /plan_name|device_access|expires_at|upstream|DELETE|device_code/);
     assert.equal(params[0], params.at(-4));
     assert.match(sql, /next_run_at=\? AND next_run_at>UTC_TIMESTAMP/);
@@ -86,8 +86,8 @@ test('background sync includes trial services in both billing states with blank-
   assert.equal(result.found, 2);
   assert.deepEqual(state.writes.map(({ params }) => params[2]), ['3974', '3975']);
   for (const { sql } of state.writes) {
-    assert.match(sql, /COALESCE\(trial_expires_at, DATE_ADD\(created_at, INTERVAL 30 DAY\)\)/);
-    assert.match(sql, /whmcs_service_id IN \(3974, 3975\) AND trial_expires_at IS NULL AND created_at IS NOT NULL/);
+    assert.match(sql, /COALESCE\(trial_expires_at, DATE_ADD\(COALESCE\(original_activated_at, created_at\), INTERVAL 30 DAY\)\)/);
+    assert.match(sql, /whmcs_service_id IN \(3974, 3975\) AND trial_expires_at IS NULL AND COALESCE\(original_activated_at, created_at\) IS NOT NULL/);
     assert.doesNotMatch(sql, /DATE_ADD\((?:NOW\(\)|UTC_TIMESTAMP\(\))/);
   }
 });

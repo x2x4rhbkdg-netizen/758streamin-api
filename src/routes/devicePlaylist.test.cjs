@@ -11,7 +11,12 @@ function fixture(overrides = {}) {
     if (sql.includes('SELECT')) return [[{ ...device }]];
     writes.push({ sql, values });
     if (sql.includes('activation_mode=VALUES')) device.activation_mode = values[1];
-    if (sql.includes("SET status='active'")) device.status = 'active';
+    if (sql.includes("status='active'")) {
+      assert.match(sql, /original_activated_at=CASE WHEN status='pending' THEN COALESCE\(original_activated_at, NOW\(\)\) ELSE original_activated_at END/);
+      assert.ok(sql.indexOf('original_activated_at=') < sql.indexOf("status='active'"));
+      if (device.status === 'pending' && !device.original_activated_at) device.original_activated_at = '2026-11-26 12:00:00';
+      device.status = 'active';
+    }
     return [{ affectedRows: 1 }];
   };
   const connection = { execute, beginTransaction: async () => {}, commit: async () => { committed++; },
@@ -46,8 +51,10 @@ test('pending device becomes dashboard-active with playlist-only credentials, in
   const f = fixture();
   assert.equal((await f.invoke()).code, 200);
   assert.equal(f.device.status, 'active'); assert.equal(f.device.activation_mode, 'playlist');
+  assert.equal(f.device.original_activated_at, '2026-11-26 12:00:00');
   assert.equal(f.signed[0].playlist_only, true); assert.equal(f.committed, 1); assert.equal(f.released, 1);
   assert.equal((await f.invoke()).code, 200); assert.equal(f.device.activation_mode, 'playlist');
+  assert.equal(f.device.original_activated_at, '2026-11-26 12:00:00');
   assert.equal((await f.invoke('/device/auth')).code, 200);
   assert.equal(f.signed.at(-1).playlist_only, true);
   assert.ok(f.writes.every(write => !write.sql.includes('device_upstream')));
@@ -58,6 +65,13 @@ test('playlist use does not replace an active provider subscription', async () =
   assert.equal((await f.invoke()).code, 200);
   assert.equal(f.device.activation_mode, 'provider');
   assert.equal(f.signed[0].playlist_only, true);
+  assert.equal(f.device.original_activated_at, undefined);
+});
+
+test('playlist activation preserves a recorded activation even if device is pending again', async () => {
+  const f = fixture({ original_activated_at: '2026-01-01 12:00:00' });
+  assert.equal((await f.invoke()).code, 200);
+  assert.equal(f.device.original_activated_at, '2026-01-01 12:00:00');
 });
 
 test('wrong UUID, suspended devices and expired access cannot auto-activate', async () => {

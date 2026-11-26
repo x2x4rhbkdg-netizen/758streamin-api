@@ -1125,6 +1125,7 @@ router.get("/devices", adminAuth, async (req, res) => {
           ELSE FALSE
         END AS online,
         d.created_at,
+        d.original_activated_at,
         d.updated_at,
         a.expires_at,
         a.max_streams,
@@ -1507,6 +1508,9 @@ router.patch("/devices/:code", adminAuth, async (req, res) => {
       }
 
       if (hasStatus) {
+        if (nextStatus === 'active') {
+          updates.push("original_activated_at=CASE WHEN status='pending' THEN COALESCE(original_activated_at, NOW()) ELSE original_activated_at END");
+        }
         updates.push("status=?");
         params.push(nextStatus);
       }
@@ -1626,6 +1630,7 @@ router.patch("/devices/:code", adminAuth, async (req, res) => {
         d.whmcs_last_sync_at,
         d.last_seen_at,
         d.created_at,
+        d.original_activated_at,
         d.updated_at,
         a.expires_at,
         a.max_streams,
@@ -1737,8 +1742,9 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         whmcs_account_number=?,
         whmcs_billing_status=?,
         whmcs_next_due_date=?,
+        original_activated_at=CASE WHEN status='pending' AND LOWER(TRIM(?))='active' THEN COALESCE(original_activated_at, NOW()) ELSE original_activated_at END,
         status=CASE LOWER(TRIM(?)) WHEN 'active' THEN 'active' WHEN 'suspended' THEN 'suspended' ELSE status END,
-        trial_expires_at=CASE WHEN ? IN (3974, 3975) THEN COALESCE(trial_expires_at, DATE_ADD(created_at, INTERVAL 30 DAY)) ELSE NULL END,
+        trial_expires_at=CASE WHEN ? IN (3974, 3975) THEN COALESCE(trial_expires_at, DATE_ADD(COALESCE(original_activated_at, created_at), INTERVAL 30 DAY)) ELSE NULL END,
         whmcs_last_sync_at=NOW(),
         updated_at=NOW()
       WHERE id=?
@@ -1752,6 +1758,7 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         whmcsAccountNumber,
         service.status,
         service.next_due_date,
+        service.status,
         service.status,
         service.service_id,
         dev.id,
@@ -1806,7 +1813,8 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         d.whmcs_billing_status,
         d.whmcs_next_due_date,
         d.whmcs_last_sync_at,
-        d.trial_expires_at
+        d.trial_expires_at,
+        d.original_activated_at
       FROM devices d
       WHERE d.id=?
       LIMIT 1
@@ -1925,7 +1933,8 @@ router.post("/devices/:code/activate", adminAuth, async (req, res) => {
     }
 
     await pool.execute(
-      `UPDATE devices SET status='active', updated_at=NOW() WHERE id=?`,
+      `UPDATE devices SET original_activated_at=CASE WHEN status='pending' THEN COALESCE(original_activated_at, NOW()) ELSE original_activated_at END,
+        status='active', updated_at=NOW() WHERE id=?`,
       [dev.id]
     );
 

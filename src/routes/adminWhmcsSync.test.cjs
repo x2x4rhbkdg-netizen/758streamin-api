@@ -3,12 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = true, billingStatus = 'Active', trialExpiry = '2026-01-01' } = {}) {
+function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = true, billingStatus = 'Active', trialExpiry = '2026-01-01', activatedAt = null } = {}) {
   const source = fs.readFileSync(path.join(__dirname, 'admin.routes.cjs'), 'utf8');
   const start = source.indexOf('router.post("/devices/:code/whmcs-sync",');
   const end = source.indexOf('\n/**', start);
   const queries = [], fetched = [], access = [];
-  const device = { id: 10, device_code: 'FIX123', reseller_admin_id: owner, status, whmcs_service_id: 100, trial_expires_at: trialExpiry, created_at: '2026-01-01 12:00:00' };
+  const device = { id: 10, device_code: 'FIX123', reseller_admin_id: owner, status, whmcs_service_id: 100, trial_expires_at: trialExpiry, created_at: '2026-01-01 12:00:00', original_activated_at: activatedAt };
   let handler;
   vm.runInNewContext(source.slice(start, end), {
     adminAuth() {}, router: { post(_path, _auth, callback) { handler = callback; } },
@@ -20,9 +20,13 @@ function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = t
       }
       if (sql.trim().startsWith('SELECT')) return [[device]];
       if (sql.includes('status=CASE LOWER(TRIM(?))')) {
-        assert.match(sql, /THEN COALESCE\(trial_expires_at, DATE_ADD\(created_at, INTERVAL 30 DAY\)\) ELSE NULL END/);
+        assert.match(sql, /THEN COALESCE\(trial_expires_at, DATE_ADD\(COALESCE\(original_activated_at, created_at\), INTERVAL 30 DAY\)\) ELSE NULL END/);
+        assert.match(sql, /original_activated_at=CASE WHEN status='pending' AND LOWER\(TRIM\(\?\)\)='active' THEN COALESCE\(original_activated_at, NOW\(\)\) ELSE original_activated_at END/);
+        assert.equal(params.at(-4), params.at(-3));
+        assert.ok(sql.indexOf('original_activated_at=') < sql.indexOf('status=CASE'));
+        if (device.status === 'pending' && String(params.at(-4)).trim().toLowerCase() === 'active' && !device.original_activated_at) device.original_activated_at = '2026-11-01 12:00:00';
         if (!['3974', '3975'].includes(String(params.at(-2)))) device.trial_expires_at = null;
-        else if (device.trial_expires_at == null) device.trial_expires_at = '2026-01-31 12:00:00';
+        else if (device.trial_expires_at == null) device.trial_expires_at = new Date(Date.parse((device.original_activated_at || device.created_at).replace(' ', 'T') + 'Z') + 30 * 86400000).toISOString().slice(0, 19).replace('T', ' ');
         const value = String(params.at(-3)).trim().toLowerCase();
         if (['active', 'suspended'].includes(value)) device.status = value;
       }
@@ -93,6 +97,34 @@ test('Active WHMCS billing activates suspended/pending devices; Suspended suspen
     const { sync } = fixture({ status: 'suspended', billingStatus });
     assert.equal((await sync()).body.device.status, 'suspended');
   }
+});
+
+test('WHMCS first activation records one timestamp and uses it before creation for blank trial expiry', async () => {
+  for (const id of [3974, 3975]) {
+    const { sync } = fixture({ status: 'pending', trialExpiry: null });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await sync({ whmcs_service_id: id });
+      assert.equal(result.body.device.original_activated_at, '2026-11-01 12:00:00');
+      assert.equal(result.body.device.trial_expires_at, '2026-12-01 12:00:00');
+    }
+  }
+});
+
+test('WHMCS does not invent legacy activation dates or overwrite a stored original', async () => {
+  for (const status of ['active', 'suspended', 'pending']) {
+    const known = fixture({ status, activatedAt: '2026-02-01 12:00:00', trialExpiry: null });
+    const result = await known.sync({ whmcs_service_id: 3974 });
+    assert.equal(result.body.device.original_activated_at, '2026-02-01 12:00:00');
+    assert.equal(result.body.device.trial_expires_at, '2026-03-03 12:00:00');
+  }
+  for (const status of ['active', 'suspended']) {
+    const legacy = fixture({ status, trialExpiry: null });
+    const result = await legacy.sync({ whmcs_service_id: 3975 });
+    assert.equal(result.body.device.original_activated_at, null);
+    assert.equal(result.body.device.trial_expires_at, '2026-01-31 12:00:00');
+  }
+  const pending = fixture({ status: 'pending', billingStatus: 'Suspended' });
+  assert.equal((await pending.sync()).body.device.original_activated_at, null);
 });
 test('resellers can sync other owners and unassigned active devices without changing ownership', async () => {
   for (const owner of [3, null]) {

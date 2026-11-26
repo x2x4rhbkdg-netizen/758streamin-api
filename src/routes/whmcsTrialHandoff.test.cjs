@@ -17,7 +17,11 @@ function fixture({ authorized = true, found = true, fail = false, deviceFound = 
     pool: { async execute(sql, params) {
       queries.push(sql);
       if (sql.includes('UPDATE devices')) {
-        assert.match(sql, /trial_expires_at=CASE WHEN \? IN \(3974, 3975\) THEN COALESCE\(trial_expires_at, DATE_ADD\(created_at, INTERVAL 30 DAY\)\) ELSE NULL END/);
+        assert.match(sql, /original_activated_at=CASE WHEN status='pending' AND LOWER\(TRIM\(\?\)\)='active' THEN COALESCE\(original_activated_at, NOW\(\)\) ELSE original_activated_at END/);
+        assert.equal(params.at(-4), 'Active');
+        assert.equal(params.at(-3), 'Active');
+        assert.ok(sql.indexOf('original_activated_at=') < sql.indexOf('status=CASE'));
+        assert.match(sql, /trial_expires_at=CASE WHEN \? IN \(3974, 3975\) THEN COALESCE\(trial_expires_at, DATE_ADD\(COALESCE\(original_activated_at, created_at\), INTERVAL 30 DAY\)\) ELSE NULL END/);
         assert.equal(params.at(-2), serviceId);
         if (![3974, 3975].includes(serviceId)) device.trial_expires_at = null;
         else if (device.trial_expires_at == null) device.trial_expires_at = '2026-01-31 12:00:00';

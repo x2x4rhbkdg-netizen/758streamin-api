@@ -45,6 +45,7 @@ CREATE TABLE IF NOT EXISTS devices (
   customer_name VARCHAR(255) NULL,
   customer_phone VARCHAR(32) NULL,
   status       ENUM('pending','active','suspended') NOT NULL DEFAULT 'pending',
+  original_activated_at DATETIME NULL,
   platform     VARCHAR(64) NULL,
   model        VARCHAR(128) NULL,
   app_version  VARCHAR(32) NULL,

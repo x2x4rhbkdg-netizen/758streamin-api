@@ -404,14 +404,29 @@ reseller reassignment and existing super-admin-only fields remain restricted.
 
 WHMCS trial services `3974` (NOX) and `3975` (XXX) retain each device's existing
 `trial_expires_at` during background status sync, manual WHMCS sync, and payment
-automation. If blank, expiry is calculated as the device's `created_at` plus 30
-days, not the current sync time. Registration is a fallback because the API does
-not store an original activation timestamp. Repeated syncs do not extend the
+automation. If blank, expiry is calculated as `original_activated_at` plus 30
+days, falling back to the device's `created_at` when activation is unknown,
+not the current sync time. Repeated syncs do not extend the
 trial; older devices may receive an already-past expiry. A missing creation date
 does not grant a new trial. Other services retain the paid-service behavior of
 clearing local trial expiry. Active/Suspended status mapping and access/PIN checks
 are unchanged. This only takes effect after deployment and a successful sync;
 it does not itself update production records.
+
+`original_activated_at` is a read-only, nullable DATETIME in admin device list,
+detail and WHMCS sync responses. The first observed pending-to-active transition
+records database `NOW()` atomically, before the status update. This covers admin
+activation, admin status edits, WHMCS manual/payment activation and playlist
+activation. The API never overwrites a stored timestamp, including after a return
+to pending. Existing active/suspended devices remain null: reactivation, login,
+heartbeats and background sync must not invent an original activation date.
+Device-code replacement retains the timestamp with the original account row.
+Existing non-null trial expiry values remain authoritative and are not recalculated.
+
+Before deploying this code, apply `src/db/migrate.original-activation.mysql.sql`
+to the API database through the normal reviewed migration process. The migration
+only adds the nullable column and is rerunnable; it does not backfill historical
+dates or start any processes. Do not deploy code before the column exists.
 
 Headers:
 - `x-admin-key: <ADMIN_API_KEY>`

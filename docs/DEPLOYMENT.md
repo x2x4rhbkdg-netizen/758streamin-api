@@ -41,6 +41,19 @@ default leaves even the existing on-disk deployment unchanged. This avoids chang
 files a running process might load lazily. The existing service continues using
 its original code and in-memory playback cache.
 
+## Original Activation Timestamp Migration
+
+Before activating code that uses `devices.original_activated_at`, back up the API
+database and apply `src/db/migrate.original-activation.mysql.sql` through the
+reviewed database migration process. Release preparation and activation scripts
+do not apply SQL migrations automatically. Adding a column may require a metadata
+lock on the devices table; schedule and verify this separately from code activation.
+
+The migration is additive and rerunnable. It leaves legacy activation dates null
+rather than guessing. Older API code can continue with the nullable extra column;
+leave it in place if rolling code back. Confirm the column exists before activating
+the new release. No backfill of historical activation timestamps is performed.
+
 ## Manual Activation Of The Existing Directory
 
 For the current ordinary-directory layout, the reusable activation script is

@@ -74,12 +74,12 @@ function createWhmcsStatusSync({ pool, env, fetcher = fetch, logger = console })
           const batch = matching.slice(offset, offset + 250);
           const billing = status === 'active' ? 'Active' : 'Suspended';
           const [result] = await pool.execute(`UPDATE devices SET status=?, whmcs_billing_status=?,
-            trial_expires_at=CASE WHEN whmcs_service_id IN (3974, 3975) THEN COALESCE(trial_expires_at, DATE_ADD(created_at, INTERVAL 30 DAY)) ELSE NULL END, updated_at=NOW()
+            trial_expires_at=CASE WHEN whmcs_service_id IN (3974, 3975) THEN COALESCE(trial_expires_at, DATE_ADD(COALESCE(original_activated_at, created_at), INTERVAL 30 DAY)) ELSE NULL END, updated_at=NOW()
             WHERE whmcs_service_id IN (${batch.map(() => '?').join(',')})
               AND status IN ('active', 'suspended')
               AND (status<>? OR NOT (whmcs_billing_status <=> ?)
                 OR (whmcs_service_id NOT IN (3974, 3975) AND trial_expires_at IS NOT NULL)
-                OR (whmcs_service_id IN (3974, 3975) AND trial_expires_at IS NULL AND created_at IS NOT NULL))
+                OR (whmcs_service_id IN (3974, 3975) AND trial_expires_at IS NULL AND COALESCE(original_activated_at, created_at) IS NOT NULL))
               AND EXISTS (SELECT 1 FROM api_background_jobs WHERE job_name=? AND next_run_at=? AND next_run_at>UTC_TIMESTAMP())`,
             [status, billing, ...batch, status, billing, JOB, lease]);
           changed += Number(result.affectedRows || 0);
