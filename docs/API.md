@@ -402,6 +402,17 @@ suspension, service credentials, WHMCS sync, parental PIN and content settings
 are available across owners. Supporting an assigned device does not reassign it;
 reseller reassignment and existing super-admin-only fields remain restricted.
 
+WHMCS trial services `3974` (NOX) and `3975` (XXX) retain each device's existing
+`trial_expires_at` during background status sync, manual WHMCS sync, and payment
+automation. If blank, expiry is calculated as the device's `created_at` plus 30
+days, not the current sync time. Registration is a fallback because the API does
+not store an original activation timestamp. Repeated syncs do not extend the
+trial; older devices may receive an already-past expiry. A missing creation date
+does not grant a new trial. Other services retain the paid-service behavior of
+clearing local trial expiry. Active/Suspended status mapping and access/PIN checks
+are unchanged. This only takes effect after deployment and a successful sync;
+it does not itself update production records.
+
 Headers:
 - `x-admin-key: <ADMIN_API_KEY>`
 

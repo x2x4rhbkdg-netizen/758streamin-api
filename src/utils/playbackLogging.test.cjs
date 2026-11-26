@@ -22,6 +22,54 @@ function fixture() {
   return { logs, logging, diagnostics, request, finish, advance: value => { time = value; } };
 }
 
+test('authorization reasons are allowlisted, credential-free and emitted once with the outcome', async () => {
+  const f = fixture();
+  for (const reason of ['PLAYBACK_TOKEN_EXPIRED', 'PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_NOT_ACTIVE', 'PLAYBACK_DEVICE_NOT_FOUND']) {
+    await f.request('/playback/embedded-hls', res => {
+      f.logging.authorizationFailure(reason);
+      f.logging.authorizationFailure('PRIVATE-TOKEN https://user:password@example.test');
+      f.finish(res, 401);
+    });
+    const record = f.logs.at(-1);
+    assert.equal(record.authorization_reason, reason);
+    assert.equal(record.stage, 'authorization');
+    assert.equal(record.session_ref, undefined);
+    assert.equal(record.stream_id, undefined);
+  }
+  assert.equal(f.logs.length, 4);
+  await f.request('/adult/resolve', res => {
+    f.logging.authorizationFailure('PLAYBACK_TOKEN_INVALID');
+    f.finish(res, 401);
+  });
+  assert.equal(f.logs.at(-1).authorization_reason, undefined);
+  await f.request('/playback/hls', res => f.finish(res));
+  assert.equal(f.logs.at(-1).authorization_reason, undefined);
+  assert.doesNotMatch(JSON.stringify(f.logs), /PRIVATE|password|example\.test|untrusted/);
+  assert.doesNotThrow(() => f.logging.authorizationFailure('PLAYBACK_TOKEN_INVALID'));
+});
+
+test('authorization reasons retain the existing failure budget and request isolation', async () => {
+  const f = fixture();
+  await Promise.all(['PLAYBACK_TOKEN_EXPIRED', 'PLAYBACK_DEVICE_NOT_FOUND'].map(reason =>
+    f.request('/playback/hls', async res => {
+      f.logging.authorizationFailure(reason);
+      await new Promise(resolve => setImmediate(resolve));
+      f.finish(res, 401);
+    })));
+  assert.deepEqual(f.logs.map(row => row.authorization_reason).sort(), ['PLAYBACK_DEVICE_NOT_FOUND', 'PLAYBACK_TOKEN_EXPIRED']);
+  for (let i = 0; i < 63; i++) await f.request('/playback/hls', res => {
+    f.logging.authorizationFailure('PLAYBACK_TOKEN_INVALID');
+    f.finish(res, 401);
+  });
+  assert.equal(f.logs.length, 60);
+  f.advance(60000);
+  await f.request('/playback/hls', res => {
+    f.logging.authorizationFailure('PLAYBACK_TOKEN_EXPIRED');
+    f.finish(res, 401);
+  });
+  assert.equal(f.logs.at(-1).suppressed_since_last_log, 5);
+});
+
 test('stream lifecycle logs accept only bounded event names, counters and flags', async () => {
   const f = fixture();
   await f.request('/movies/stream/PRIVATE-TICKET', res => {

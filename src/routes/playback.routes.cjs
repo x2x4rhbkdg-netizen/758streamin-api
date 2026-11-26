@@ -1040,6 +1040,7 @@ async function resolvePlaybackContext(token) {
     const failure = new Error(expired ? 'playback token expired' : notActive ? 'playback token not active' : 'invalid playback token');
     failure.status = 401;
     failure.playbackCode = expired ? 'PLAYBACK_TOKEN_EXPIRED' : notActive ? 'PLAYBACK_TOKEN_NOT_ACTIVE' : 'PLAYBACK_TOKEN_INVALID';
+    playbackLogging.authorizationFailure(failure.playbackCode);
     throw failure;
   }
 
@@ -1055,6 +1056,7 @@ async function resolvePlaybackContext(token) {
   );
   const device = rows[0];
   if (!device) {
+    playbackLogging.authorizationFailure('PLAYBACK_DEVICE_NOT_FOUND');
     const err = new Error("device not found");
     err.status = 401;
     throw err;

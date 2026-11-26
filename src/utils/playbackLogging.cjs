@@ -28,7 +28,14 @@ function createPlaybackLogging({ logger = console, secret = process.env.PLAYBACK
     const state = storage.getStore();
     if (!state) return {};
     const { request_id, route, stream_id, media_type, platform, session_ref, stage } = state;
-    return { request_id, route, stream_id, media_type, platform, session_ref, stage, source_kind: state.source_kind, ...state.destination };
+    return { request_id, route, stream_id, media_type, platform, session_ref, stage, authorization_reason: state.authorization_reason, source_kind: state.source_kind, ...state.destination };
+  }
+  function authorizationFailure(reason) {
+    const state = storage.getStore();
+    if (!state || !/^\/playback\//.test(state.route)) return;
+    if (['PLAYBACK_TOKEN_EXPIRED', 'PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_NOT_ACTIVE', 'PLAYBACK_DEVICE_NOT_FOUND'].includes(reason)) {
+      state.authorization_reason = reason;
+    }
   }
   function identify(payload, device, token) {
     const state = storage.getStore();
@@ -117,7 +124,7 @@ function createPlaybackLogging({ logger = console, secret = process.env.PLAYBACK
     }
     emit(event, fields);
   }
-  return { middleware, identify, stage, target, resolveSource, failure, context, source, debug };
+  return { middleware, identify, authorizationFailure, stage, target, resolveSource, failure, context, source, debug };
 }
 
 const playbackLogging = createPlaybackLogging();

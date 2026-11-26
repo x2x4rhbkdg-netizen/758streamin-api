@@ -21,6 +21,7 @@ function fixture() {
   const handlers = new Map();
   const state = {
   reads: 0,
+  authorizationReasons: [],
   serverErrors: 0,
   row: {
     status: 'active',
@@ -33,7 +34,7 @@ function fixture() {
   assetPayload: null
 };
   const context = vm.createContext({ AbortController, jwt, env: { JWT_SECRET: secret }, PLAYBACK_AUD: 'playback', PLAYBACK_ISS: 'streamin-api',
-    playbackLogging: { identify() {} },
+    playbackLogging: { identify() {}, authorizationFailure(reason) { state.authorizationReasons.push(reason); } },
     pool: { async execute() {
       state.reads++; if (state.dbFailure) throw new Error('database failure');
       return [state.row ? [state.row] : []];
@@ -78,6 +79,7 @@ test('expired JWTs return quiet, non-cacheable 401 on every playback route befor
     assert.equal(res.headers['Cache-Control'], 'no-store');
   }
   assert.equal(f.state.reads, 0); assert.equal(f.state.serverErrors, 0);
+  assert.deepEqual(f.state.authorizationReasons, paths.map(() => 'PLAYBACK_TOKEN_EXPIRED'));
 });
 test('bad signatures, wrong audience/issuer, malformed and not-yet-valid tokens remain denied', async () => {
   const f = fixture();
@@ -87,6 +89,10 @@ test('bad signatures, wrong audience/issuer, malformed and not-yet-valid tokens 
     assert.ok(['PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_NOT_ACTIVE'].includes(res.body.code));
   }
   assert.equal(f.state.reads, 0); assert.equal(f.state.serverErrors, 0);
+  assert.deepEqual(f.state.authorizationReasons, [
+    'PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_INVALID',
+    'PLAYBACK_TOKEN_INVALID', 'PLAYBACK_TOKEN_NOT_ACTIVE'
+  ]);
 });
 test('valid tokens still require fresh SQL authorization; deleted, suspended and expired devices are denied', async () => {
   const f = fixture();
@@ -97,11 +103,13 @@ test('valid tokens still require fresh SQL authorization; deleted, suspended and
     assert.equal(res.code, status); assert.equal(res.body.code, undefined);
   }
   assert.equal(f.state.reads, 4); assert.equal(f.state.serverErrors, 0);
+  assert.deepEqual(f.state.authorizationReasons, ['PLAYBACK_DEVICE_NOT_FOUND']);
 });
 test('database errors are server failures, not invalid tokens, including the redirect endpoint', async () => {
   const f = fixture(); f.state.dbFailure = true;
   for (const path of paths) assert.equal((await f.request(path, token())).code, 500);
   assert.equal(f.state.serverErrors, paths.length);
+  assert.deepEqual(f.state.authorizationReasons, []);
 });
 
 test('both asset routes reject deleted, suspended and expired devices before any upstream request', async () => {

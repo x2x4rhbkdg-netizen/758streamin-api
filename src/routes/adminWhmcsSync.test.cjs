@@ -3,12 +3,12 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
-function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = true, billingStatus = 'Active' } = {}) {
+function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = true, billingStatus = 'Active', trialExpiry = '2026-01-01' } = {}) {
   const source = fs.readFileSync(path.join(__dirname, 'admin.routes.cjs'), 'utf8');
   const start = source.indexOf('router.post("/devices/:code/whmcs-sync",');
   const end = source.indexOf('\n/**', start);
   const queries = [], fetched = [], access = [];
-  const device = { id: 10, device_code: 'FIX123', reseller_admin_id: owner, status, whmcs_service_id: 100, trial_expires_at: '2026-01-01' };
+  const device = { id: 10, device_code: 'FIX123', reseller_admin_id: owner, status, whmcs_service_id: 100, trial_expires_at: trialExpiry, created_at: '2026-01-01 12:00:00' };
   let handler;
   vm.runInNewContext(source.slice(start, end), {
     adminAuth() {}, router: { post(_path, _auth, callback) { handler = callback; } },
@@ -20,8 +20,10 @@ function fixture({ owner = 2, status = 'active', claimRows = 1, serviceFound = t
       }
       if (sql.trim().startsWith('SELECT')) return [[device]];
       if (sql.includes('status=CASE LOWER(TRIM(?))')) {
-        if (sql.includes('trial_expires_at=NULL')) device.trial_expires_at = null;
-        const value = String(params.at(-2)).trim().toLowerCase();
+        assert.match(sql, /THEN COALESCE\(trial_expires_at, DATE_ADD\(created_at, INTERVAL 30 DAY\)\) ELSE NULL END/);
+        if (!['3974', '3975'].includes(String(params.at(-2)))) device.trial_expires_at = null;
+        else if (device.trial_expires_at == null) device.trial_expires_at = '2026-01-31 12:00:00';
+        const value = String(params.at(-3)).trim().toLowerCase();
         if (['active', 'suspended'].includes(value)) device.status = value;
       }
       return [{ affectedRows: 1 }];
@@ -53,8 +55,29 @@ test('verified WHMCS sync clears the local trial and returns its explicit null v
   assert.equal(result.body.device.trial_expires_at, null);
   assert.ok(queries.some(({ sql }) => sql.includes('SELECT') && sql.includes('d.trial_expires_at')));
   const update = queries.find(({ sql }) => sql.includes('status=CASE'));
-  assert.match(update.sql, /trial_expires_at=NULL/);
+  assert.match(update.sql, /trial_expires_at=CASE WHEN \? IN \(3974, 3975\) THEN COALESCE/);
   assert.doesNotMatch(update.sql, /device_access|DELETE/);
+});
+test('manual sync preserves shared trial expiry for both trial service IDs and billing states', async () => {
+  for (const id of [3974, 3975]) for (const billingStatus of ['Active', 'Suspended']) {
+    const { sync, queries } = fixture({ billingStatus });
+    const result = await sync({ whmcs_service_id: id });
+    assert.equal(result.code, 200);
+    assert.equal(result.body.device.trial_expires_at, '2026-01-01');
+    assert.equal(result.body.device.status, billingStatus.toLowerCase());
+    assert.equal(queries.find(({ sql }) => sql.includes('status=CASE')).params.at(-2), id);
+  }
+});
+
+test('manual trial sync repairs blank expiry from creation even when that date is in the past, without renewal', async () => {
+  for (const id of [3974, 3975]) {
+    const { sync } = fixture({ trialExpiry: null });
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const result = await sync({ whmcs_service_id: id });
+      assert.equal(result.code, 200);
+      assert.equal(result.body.device.trial_expires_at, '2026-01-31 12:00:00');
+    }
+  }
 });
 test('Active WHMCS billing activates suspended/pending devices; Suspended suspends them', async () => {
   for (const status of ['pending', 'suspended']) {

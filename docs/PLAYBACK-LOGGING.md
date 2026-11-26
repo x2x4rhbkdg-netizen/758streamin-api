@@ -208,6 +208,25 @@ with the new watchdog bypassed in the test process, so it is not claimed as a
 passing recovery test. These are local transport tests, not production Apache,
 MariaDB, provider-network or physical-TV playback proof.
 
+## Playback Authorization Reasons
+
+Playback JWT and missing-device denials add an allowlisted `authorization_reason`
+to the existing `[playback]` completion record: `PLAYBACK_TOKEN_EXPIRED`,
+`PLAYBACK_TOKEN_INVALID`, `PLAYBACK_TOKEN_NOT_ACTIVE`, or
+`PLAYBACK_DEVICE_NOT_FOUND`. Invalid includes malformed tokens, bad signatures,
+and audience/issuer mismatches; it does not distinguish these subtypes.
+HTTP response bodies, status codes and authorization checks are unchanged.
+No token, decoded claim, device identifier, raw error message or URL is added.
+Denied requests still have no session/channel identity. Reasons use the existing
+60-per-minute failure budget; suppression counts are not per-reason totals.
+
+After an approved deployment, capture only these sanitized records:
+
+```bash
+journalctl -u 758streamin-api.service --since "15 minutes ago" --no-pager -o cat |
+  grep '^\[playback\] ' | grep '"authorization_reason":'
+```
+
 ## Adult Resolve Handoff
 
 

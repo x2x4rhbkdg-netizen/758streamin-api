@@ -1738,7 +1738,7 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         whmcs_billing_status=?,
         whmcs_next_due_date=?,
         status=CASE LOWER(TRIM(?)) WHEN 'active' THEN 'active' WHEN 'suspended' THEN 'suspended' ELSE status END,
-        trial_expires_at=NULL,
+        trial_expires_at=CASE WHEN ? IN (3974, 3975) THEN COALESCE(trial_expires_at, DATE_ADD(created_at, INTERVAL 30 DAY)) ELSE NULL END,
         whmcs_last_sync_at=NOW(),
         updated_at=NOW()
       WHERE id=?
@@ -1753,6 +1753,7 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         service.status,
         service.next_due_date,
         service.status,
+        service.service_id,
         dev.id,
       ]
     );
