@@ -25,3 +25,27 @@ do not register sources that distinguish multiple file variants by query alone.
 This does not transcode video, extract PGS, run OCR at request time, or download
 subtitles from external services. PGS requires separate conversion and timing
 review before a complete WebVTT file can be provisioned.
+
+## Automatic English lookup
+
+For Movies, Series and Anime, set `OPENSUBTITLES_API_KEY` on the API server to an
+OpenSubtitles.com application key authorized for this service. Optionally set
+`OPENSUBTITLES_USER_AGENT` to the registered application name and version.
+No key is stored in the LG app. Automatic search is off when no API key is set.
+Without OpenSubtitles account authentication, the integration uses the
+provider's anonymous download allowance.
+
+If no English sidecar is registered, the playback response may include
+`subtitleLookupTicket`. The LG starts the existing video before calling
+`POST /v1/movies/subtitles` with this short-lived, device-bound ticket. The active
+API process checks the device's current catalog access again. The ticket is
+in-memory and must be redeemed by the same API process.
+
+The API reads two validated 64 KiB ranges from a resolved video file to compute
+its OpenSubtitles fingerprint. It does not send the media URL or file bytes to
+OpenSubtitles, use title-only matches, transcode video, or extract embedded
+captions. It accepts confirmed English file matches, excludes forced-only and
+multi-part releases, and converts supported SRT to WebVTT. A matching manually
+registered English sidecar takes priority. Missing matches, unavailable ranges,
+provider limits, and timeouts leave playback unchanged. Automatic lookup has
+bounded concurrency and short-lived in-memory positive and negative caches.

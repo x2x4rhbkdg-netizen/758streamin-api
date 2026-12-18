@@ -6,6 +6,11 @@ const { requireDiscoveredSource } = require('../utils/movieSourceSessions.cjs');
 const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
 const { readMovieSubtitles } = require('../utils/movieSubtitles.cjs');
+const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
+const automaticSubtitles = createAutomaticSubtitles({
+  apiKey: process.env.OPENSUBTITLES_API_KEY,
+  agent: process.env.OPENSUBTITLES_USER_AGENT,
+});
 const router = Router();
 const active = new Set();
 router.post('/movies/resolve', authJwt, async (req, res) => {
@@ -19,8 +24,13 @@ router.post('/movies/resolve', authJwt, async (req, res) => {
     // The signed source capability, not a client-supplied section, determines access.
     requireCatalogAccess(settings, input.section);
     const result = await resolveMovieSource(settings, input);
-    const tracks = await readMovieSubtitles(process.env.MOVIE_WEBVTT_DIR, input, result.protectedPlaybackUrl || result.playbackUrl);
+    const mediaUrl = result.protectedPlaybackUrl || result.playbackUrl;
+    const tracks = await readMovieSubtitles(process.env.MOVIE_WEBVTT_DIR, input, mediaUrl);
     const captions = tracks.length ? { subtitleTracks: tracks } : {};
+    if (!tracks.some(({ language }) => /^(en|eng)(?:-|$)/i.test(language))) {
+      const ticket = automaticSubtitles.issue(mediaUrl, device, input.section);
+      if (ticket) captions.subtitleLookupTicket = ticket;
+    }
     if (result.protectedPlaybackUrl) {
       const base = new URL(process.env.MOVIE_PLAYBACK_BASE_URL || 'https://api.758streamin.com');
       if (base.protocol !== 'https:' || base.username || base.password) throw new Error('Invalid movie playback base URL');
@@ -31,5 +41,17 @@ router.post('/movies/resolve', authJwt, async (req, res) => {
   } catch (error) {
     return res.status(error.status || 502).json({ error: error.status ? error.message : 'Movie playback temporarily unavailable' });
   } finally { active.delete(device); }
+});
+router.post('/movies/subtitles', authJwt, async (req, res) => {
+  res.set('Cache-Control', 'no-store');
+  const record = automaticSubtitles.readTicket(req.body?.ticket, req.device.device_id);
+  if (!record) return res.status(404).json({ error: 'Subtitle lookup unavailable' });
+  try {
+    const settings = await readMovieSettings(req.device.device_id);
+    requireCatalogAccess(settings, record.section);
+    return res.json({ subtitleTracks: await automaticSubtitles.find(record.url) });
+  } catch (error) {
+    return res.status(error.status || 502).json({ error: 'Subtitle lookup unavailable' });
+  }
 });
 module.exports = router;

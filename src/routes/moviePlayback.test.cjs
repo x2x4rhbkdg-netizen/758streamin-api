@@ -5,11 +5,11 @@ const vm = require('node:vm');
 const { createSourceCapabilities } = require('../utils/movieSourceSessions.cjs');
 const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 
-function fixture(settings) {
-  let handler, resolutions = 0;
+function fixture(settings, automatic) {
+  let handler, subtitles, resolutions = 0;
   const capabilities = createSourceCapabilities('test-secret');
   const context = { module: { exports: {} }, URL, process: { env: { JWT_SECRET: 'test-secret' } }, require(name) {
-    if (name === 'express') return { Router: () => ({ post(_path, _auth, callback) { handler = callback; } }) };
+    if (name === 'express') return { Router: () => ({ post(path, _auth, callback) { if (path === "/movies/resolve") handler = callback; else subtitles = callback; } }) };
     if (name.includes('authJwt')) return { authJwt() {} };
     if (name.includes('movieSettings')) return { readMovieSettings: async () => settings };
     if (name.includes('movieResolver')) return { resolveMovieSource: async () => {
@@ -17,14 +17,15 @@ function fixture(settings) {
     } };
     if (name.includes('movieSourceSessions')) return capabilities;
     if (name.includes('moviePlaybackTickets')) return { createPlaybackTickets };
+    if (automatic && name.includes('automaticMovieSubtitles')) return { createAutomaticSubtitles: () => automatic };
     return require(name);
   } };
   vm.runInNewContext(fs.readFileSync(require.resolve('./moviePlayback.routes.cjs'), 'utf8'), context);
-  return { capabilities, async run(body) {
+  return { capabilities, async run(body, route = handler, device = 1) {
     const res = { code: 200, set() {}, status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
-    await handler({ device: { device_id: 1 }, body }, res);
+    await route({ device: { device_id: device }, body }, res);
     return { code: res.code, body: res.body, resolutions };
-  } };
+  }, getSubtitle(body, device) { return this.run(body, subtitles, device); } };
 }
 
 test('playback access comes from signed Anime scope, not editable request fields', async () => {
@@ -40,4 +41,32 @@ test('playback access comes from signed Anime scope, not editable request fields
   const ordinary = allowed.capabilities.issueSource(1, hash, { type: 'movie' });
   const bypass = await allowed.run({ type: 'movie', hash, source_token: ordinary, section: 'anime' });
   assert.equal(bypass.code, 403); assert.equal(bypass.resolutions, 1);
+});
+
+test('subtitle lookup is separate from opening the protected video and rechecks signed section and device access', async () => {
+  const settings = { enabled: true, anime_enabled: true };
+  let calls = 0;
+  const automatic = {
+    issue(url, device, section) { return "fixture"; },
+    readTicket(ticket, device) { return ticket === "fixture" && device === 1 ? { url: "https://cdn.example/anime.mp4", section: "anime" } : null; },
+    async find() { calls++; return [{ language: "en", label: "English", vtt: "WEBVTT\n" }]; },
+  };
+  const api = fixture(settings, automatic);
+  const hash = "a".repeat(40);
+  const source_token = api.capabilities.issueSource(1, hash, {type:"series", section:"anime", season_int:1, episode_int:2});
+  const resolved = await api.run({type:"series", hash, source_token, season_int:1, episode_int:2, provider:"Premiumize"});
+  assert.equal(resolved.code, 200);
+  assert.equal(resolved.body.subtitleLookupTicket, "fixture");
+  assert.equal(calls, 0);
+  const ticket = new URL(resolved.body.playbackUrl).pathname.split("/").pop();
+  assert.equal(createPlaybackTickets("test-secret").read(ticket).url, "https://cdn.example/anime.mp4");
+  assert.equal((await api.getSubtitle({ticket:"fixture"}, 2)).code, 404);
+  settings.anime_enabled = false;
+  assert.equal((await api.getSubtitle({ticket:"fixture"}, 1)).code, 403);
+  assert.equal(calls, 0);
+  settings.anime_enabled = true;
+  const result = await api.getSubtitle({ticket:"fixture"}, 1);
+  assert.equal(result.code, 200);
+  assert.equal(result.body.subtitleTracks[0].language, "en");
+  assert.equal(calls, 1);
 });

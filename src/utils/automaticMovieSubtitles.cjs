@@ -1,0 +1,188 @@
+const { createHash, randomBytes } = require('node:crypto');
+const dns = require('node:dns/promises');
+const https = require('node:https');
+const { publicAddress } = require('./scraperHttp.cjs');
+const { createPinnedLookup } = require('./pinnedLookup.cjs');
+
+const SAMPLE = 64 * 1024;
+const MAX_TEXT = 256 * 1024;
+const API = 'https://api.opensubtitles.com/api/v1';
+const redirectCodes = new Set([301, 302, 303, 307, 308]);
+
+async function readHttps(value, { signal, max, range, allowHost = () => true, method = 'GET', headers = {}, body, redirects = 0 }) {
+  const url = new URL(value);
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.href.length > 12000 || !allowHost(url.hostname)) {
+    throw new Error('Unsupported subtitle lookup destination');
+  }
+  const addresses = await dns.lookup(url.hostname.replace(/^\[|\]$/g, ''), { all: true });
+  if (signal.aborted || !addresses.length || addresses.some(({ address }) => !publicAddress(address))) {
+    throw new Error('Unsupported subtitle lookup destination');
+  }
+  return new Promise((resolve, reject) => {
+    const request = https.request(url, {
+      method, signal, lookup: createPinnedLookup(addresses), autoSelectFamily: true,
+      headers: { ...headers, 'Accept-Encoding': 'identity', ...(range ? { Range: range } : {}) },
+    }, (response) => {
+      if (redirectCodes.has(response.statusCode) && redirects > 0 && response.headers.location) {
+        response.destroy();
+        try {
+          // Redirects are used only for unauthenticated media samples and downloads.
+          resolve(readHttps(new URL(response.headers.location, url).href, { signal, max, range, allowHost, redirects: redirects - 1 }));
+        } catch (error) { reject(error); }
+        return;
+      }
+      const encoding = response.headers['content-encoding'];
+      if (response.statusCode !== (range ? 206 : 200) || (encoding && encoding !== 'identity') ||
+          Number(response.headers['content-length']) > max) {
+        response.destroy();
+        reject(new Error('Subtitle lookup response unavailable'));
+        return;
+      }
+      const chunks = [];
+      let size = 0;
+      response.on('data', (chunk) => {
+        size += chunk.length;
+        if (size > max) {
+          response.destroy(new Error('Subtitle lookup response exceeds its limit'));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      response.on('error', reject);
+      response.on('end', () => resolve({ buffer: Buffer.concat(chunks), headers: response.headers }));
+    });
+    request.on('error', reject);
+    request.end(body);
+  });
+}
+
+function movieHash(size, first, last) {
+  if (size < SAMPLE * 2 || first.length !== SAMPLE || last.length !== SAMPLE) return null;
+  let sum = BigInt(size);
+  for (const bytes of [first, last]) {
+    for (let i = 0; i < SAMPLE; i += 8) sum += bytes.readBigUInt64LE(i);
+  }
+  return BigInt.asUintN(64, sum).toString(16).padStart(16, '0');
+}
+
+async function fingerprint(url, signal, read) {
+  if (/\.m3u8$/i.test(new URL(url).pathname)) return null;
+  const [first, last] = await Promise.all([
+    read(url, { signal, max: SAMPLE, range: `bytes=0-${SAMPLE - 1}`, redirects: 2 }),
+    read(url, { signal, max: SAMPLE, range: `bytes=-${SAMPLE}`, redirects: 2 }),
+  ]);
+  const initial = /^bytes 0-65535\/(\d+)$/.exec(first.headers['content-range']);
+  const tail = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(last.headers['content-range']);
+  const size = Number(initial?.[1]);
+  if (!Number.isSafeInteger(size) || !tail || +tail[1] !== size - SAMPLE || +tail[2] !== size - 1 || +tail[3] !== size) return null;
+  if (first.headers.etag && last.headers.etag && first.headers.etag !== last.headers.etag) return null;
+  return movieHash(size, first.buffer, last.buffer);
+}
+
+function toWebVtt(value) {
+  const input = value.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
+  if (Buffer.byteLength(input) > MAX_TEXT || /\u0000/.test(input)) return null;
+  if (/^WEBVTT(?:[ \t]|\n)/.test(input)) {
+    return /(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}[ \t]+-->[ \t]+(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}/.test(input) ? input + '\n' : null;
+  }
+  const cues = [];
+  for (const block of input.split(/\n[ \t]*\n/)) {
+    const lines = block.split('\n');
+    if (/^\d+$/.test(lines[0]?.trim())) lines.shift();
+    const timing = /^(\d{2,}:\d{2}:\d{2})[,.](\d{3})[ \t]+-->[ \t]+(\d{2,}:\d{2}:\d{2})[,.](\d{3})$/.exec(lines.shift()?.trim());
+    if (timing && lines.some(line => line.trim())) {
+      cues.push(`${timing[1]}.${timing[2]} --> ${timing[3]}.${timing[4]}\n${lines.join('\n')}`);
+    }
+  }
+  return cues.length ? `WEBVTT\n\n${cues.join('\n\n')}\n` : null;
+}
+
+const openSubtitlesHost = host => host === 'opensubtitles.com' || host.endsWith('.opensubtitles.com');
+
+function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now } = {}) {
+  const tickets = new Map(), cached = new Map(), byFileHash = new Map(), inFlight = new Map(), hashJobs = new Map();
+  let providerCooldown = 0;
+  const prune = (map, max) => {
+    for (const [key, item] of map) if (item.expires <= now()) map.delete(key);
+    while (map.size >= max) map.delete(map.keys().next().value);
+  };
+  const remember = (map, key, tracks, ttl) => {
+    prune(map, 64);
+    map.set(key, { tracks, expires: now() + ttl });
+  };
+  const cacheHit = (map, key) => {
+    const entry = map.get(key);
+    return entry && entry.expires > now() ? entry.tracks : null;
+  };
+  async function lookup(hash, signal) {
+    const hit = cacheHit(byFileHash, hash);
+    if (hit) return hit;
+    if (hashJobs.has(hash)) return hashJobs.get(hash);
+    const job = (async () => {
+      const headers = { 'Api-Key': apiKey, 'User-Agent': agent, Accept: 'application/json' };
+      const query = new URLSearchParams({ foreign_parts_only: 'exclude', languages: 'en', moviehash: hash, moviehash_match: 'only' });
+      const search = await read(`${API}/subtitles?${query}`, { signal, max: 512 * 1024, headers });
+      const entries = JSON.parse(search.buffer.toString('utf8')).data;
+      const match = Array.isArray(entries) && entries.find(({ attributes: a }) =>
+        a?.moviehash_match === true && /^en(?:[-_]|$)/i.test(a.language || '') &&
+        a.foreign_parts_only !== true && a.files?.length === 1 &&
+        Number.isSafeInteger(a.files[0].file_id) && a.files[0].file_id > 0);
+      if (!match) {
+        remember(byFileHash, hash, [], 10 * 60_000);
+        return [];
+      }
+      const download = await read(`${API}/download`, {
+        signal, max: 16 * 1024, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
+        body: JSON.stringify({ file_id: match.attributes.files[0].file_id }),
+      });
+      const info = JSON.parse(download.buffer.toString('utf8'));
+      if (info.remaining === 0) providerCooldown = now() + 60 * 60_000;
+      const file = await read(info.link, { signal, max: MAX_TEXT, allowHost: openSubtitlesHost, redirects: 2 });
+      const vtt = toWebVtt(file.buffer.toString('utf8'));
+      const tracks = vtt && Buffer.byteLength(vtt) <= MAX_TEXT ? [{ language: 'en', label: 'English (OpenSubtitles)', vtt }] : [];
+      remember(byFileHash, hash, tracks, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
+      return tracks;
+    })().finally(() => hashJobs.delete(hash));
+    hashJobs.set(hash, job);
+    return job;
+  }
+  return {
+    issue(url, device, section) {
+      if (!apiKey || !url || section === 'adult') return null;
+      prune(tickets, 512);
+      const id = randomBytes(18).toString('base64url');
+      tickets.set(id, { url, device: String(device), section, expires: now() + 120_000 });
+      return id;
+    },
+    readTicket(id, device) {
+      const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
+      return record && record.expires > now() && record.device === String(device) ? record : null;
+    },
+    async find(url) {
+      const key = createHash('sha256').update(url).digest('hex');
+      const hit = cacheHit(cached, key);
+      if (hit) return hit;
+      if (inFlight.has(key)) return inFlight.get(key);
+      if (providerCooldown > now() || inFlight.size >= 2) return [];
+      const signal = AbortSignal.timeout(8000);
+      const work = (async () => {
+        try {
+          const hash = await fingerprint(url, signal, read);
+          const tracks = hash ? await lookup(hash, signal) : [];
+          remember(cached, key, tracks, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
+          return tracks;
+        } catch {
+          remember(cached, key, [], 30_000);
+          return [];
+        }
+      })();
+      let timeout;
+      const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve([]), 8500); });
+      const job = Promise.race([work, deadline]).finally(() => { clearTimeout(timeout); inFlight.delete(key); });
+      inFlight.set(key, job);
+      return job;
+    },
+  };
+}
+
+module.exports = { createAutomaticSubtitles, movieHash, toWebVtt };
