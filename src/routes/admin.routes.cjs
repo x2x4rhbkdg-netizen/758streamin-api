@@ -263,10 +263,7 @@ function normalizeWhmcsStatus(v) {
 }
 
 function toMysqlDateOnly(v) {
-  const raw = String(v || "").trim();
-  if (!raw || raw === "0000-00-00") return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return `${raw} 00:00:00`;
-  return toMysqlDatetime(raw);
+  return require('../utils/billingDate.cjs').mysqlBillingDate(v);
 }
 
 function isSchemaMismatch(err) {
@@ -1096,7 +1093,8 @@ router.get("/devices", adminAuth, async (req, res) => {
     const [rows] = await pool.execute(
       `
       SELECT
-        ${presenceOnly ? `d.id, d.device_code, d.status, d.whmcs_billing_status, d.last_seen_at,
+        ${presenceOnly ? `d.id, d.device_code, d.status, d.whmcs_billing_status,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date, d.whmcs_last_sync_at, d.last_seen_at,
         CASE WHEN d.last_seen_at IS NOT NULL
           AND TIMESTAMPDIFF(SECOND, d.last_seen_at, NOW()) <= ? THEN TRUE ELSE FALSE END AS online`
         : `
@@ -1117,7 +1115,7 @@ router.get("/devices", adminAuth, async (req, res) => {
         d.whmcs_service_id,
         d.whmcs_account_number,
         d.whmcs_billing_status,
-        d.whmcs_next_due_date,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date,
         d.whmcs_last_sync_at,
         d.last_seen_at,
         CASE
@@ -1626,7 +1624,7 @@ router.patch("/devices/:code", adminAuth, async (req, res) => {
         d.whmcs_service_id,
         d.whmcs_account_number,
         d.whmcs_billing_status,
-        d.whmcs_next_due_date,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date,
         d.whmcs_last_sync_at,
         d.last_seen_at,
         d.created_at,
@@ -1811,7 +1809,7 @@ router.post("/devices/:code/whmcs-sync", adminAuth, async (req, res) => {
         d.whmcs_service_id,
         d.whmcs_account_number,
         d.whmcs_billing_status,
-        d.whmcs_next_due_date,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date,
         d.whmcs_last_sync_at,
         d.trial_expires_at,
         d.original_activated_at

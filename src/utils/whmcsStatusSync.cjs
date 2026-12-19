@@ -1,5 +1,6 @@
 const JOB = 'whmcs-status';
 const LOCK = 'streamin-whmcs-status';
+const { billingDate, mysqlBillingDate } = require('./billingDate.cjs');
 
 function matchingDeviceStatus(value) {
   const status = String(value || '').trim().toLowerCase();
@@ -7,7 +8,7 @@ function matchingDeviceStatus(value) {
 }
 
 // Retrieve service statuses in pages, not one full customer/credential sync per device.
-async function fetchServiceStatuses(env, serviceIds, fetcher = fetch) {
+async function fetchServiceStatuses(env, serviceIds, fetcher = fetch, dueDates = new Map()) {
   const wanted = new Set(serviceIds.map(String));
   const statuses = new Map();
   const controller = new AbortController();
@@ -28,7 +29,13 @@ async function fetchServiceStatuses(env, serviceIds, fetcher = fetch) {
       const rows = Array.isArray(products) ? products : products && typeof products === 'object' ? [products] : [];
       for (const product of rows) {
         const id = String(product?.id || product?.serviceid || '');
-        if (wanted.has(id)) statuses.set(id, matchingDeviceStatus(product.status));
+        if (wanted.has(id)) {
+          statuses.set(id, matchingDeviceStatus(product.status));
+          if (Object.hasOwn(product, 'nextduedate')) {
+            const date = billingDate(product.nextduedate);
+            if (date !== undefined) dueDates.set(id, date);
+          }
+        }
       }
       offset += rows.length;
       if (statuses.size === wanted.size || offset >= Number(data.totalresults) || !rows.length) return statuses;
@@ -65,7 +72,8 @@ function createWhmcsStatusSync({ pool, env, fetcher = fetch, logger = console })
       await connection.execute('SELECT RELEASE_LOCK(?)', [LOCK]);
       locked = false;
       connection.release(); connection = null;
-      const statuses = ids.length ? await fetchServiceStatuses(env, ids, fetcher) : new Map();
+      const dueDates = new Map();
+      const statuses = ids.length ? await fetchServiceStatuses(env, ids, fetcher, dueDates) : new Map();
       let changed = 0;
       // Shared trials retain existing expiry; missing dates use registration, never sync time.
       for (const status of ['active', 'suspended']) {
@@ -82,6 +90,24 @@ function createWhmcsStatusSync({ pool, env, fetcher = fetch, logger = console })
                 OR (whmcs_service_id IN (3974, 3975) AND trial_expires_at IS NULL AND COALESCE(original_activated_at, created_at) IS NOT NULL))
               AND EXISTS (SELECT 1 FROM api_background_jobs WHERE job_name=? AND next_run_at=? AND next_run_at>UTC_TIMESTAMP())`,
             [status, billing, ...batch, status, billing, JOB, lease]);
+          changed += Number(result.affectedRows || 0);
+        }
+      }
+      // Reuse the paginated WHMCS response; no per-device billing requests.
+      const byDate = new Map();
+      for (const [id, date] of dueDates) {
+        if (!statuses.get(id)) continue;
+        if (!byDate.has(date)) byDate.set(date, []);
+        byDate.get(date).push(id);
+      }
+      for (const [date, matching] of byDate) {
+        for (let offset = 0; offset < matching.length; offset += 250) {
+          const batch = matching.slice(offset, offset + 250);
+          const [result] = await pool.execute(`UPDATE devices SET whmcs_next_due_date=?, whmcs_last_sync_at=NOW(), updated_at=NOW()
+            WHERE whmcs_service_id IN (${batch.map(() => '?').join(',')})
+              AND status IN ('active', 'suspended') AND NOT (DATE(whmcs_next_due_date) <=> ?)
+              AND EXISTS (SELECT 1 FROM api_background_jobs WHERE job_name=? AND next_run_at=? AND next_run_at>UTC_TIMESTAMP())`,
+            [mysqlBillingDate(date), ...batch, date, JOB, lease]);
           changed += Number(result.affectedRows || 0);
         }
       }

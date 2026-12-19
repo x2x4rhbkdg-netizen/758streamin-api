@@ -87,10 +87,7 @@ function toMysqlDatetime(value) {
 }
 
 function toMysqlDateOnly(value) {
-  const raw = String(value || "").trim();
-  if (!raw || raw === "0000-00-00") return null;
-  if (/^\d{4}-\d{2}-\d{2}$/.test(raw)) return `${raw} 00:00:00`;
-  return toMysqlDatetime(raw);
+  return require('../utils/billingDate.cjs').mysqlBillingDate(value);
 }
 
 function isSchemaMismatch(err) {
@@ -496,7 +493,7 @@ async function runReminderScan({ deviceCode = "", serviceId = 0, limit = 500, ad
       d.plan_name,
       d.status,
       d.whmcs_billing_status,
-      d.whmcs_next_due_date,
+      DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date,
       d.whmcs_service_id
     FROM devices d
     WHERE ${whereParts.join(" AND ")}
@@ -721,7 +718,7 @@ router.post("/whmcs/payments/auto", async (req, res) => {
         d.whmcs_client_id,
         d.whmcs_service_id,
         d.whmcs_billing_status,
-        d.whmcs_next_due_date,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS whmcs_next_due_date,
         d.whmcs_last_sync_at,
         d.trial_expires_at,
         d.original_activated_at

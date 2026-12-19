@@ -896,6 +896,7 @@ router.get("/device/adult/status", authJwt, async (req, res) => {
  *  ========================================= */
 router.get("/device/profile", authJwt, async (req, res) => {
   try {
+    res.set('Cache-Control', 'no-store, max-age=0');
     const deviceId = req.device.device_id;
     const [rows] = await pool.execute(
       `
@@ -909,6 +910,7 @@ router.get("/device/profile", authJwt, async (req, res) => {
         d.whmcs_account_number,
         d.whmcs_service_id,
         d.whmcs_next_due_date,
+        DATE_FORMAT(d.whmcs_next_due_date, '%Y-%m-%d') AS billing_due_date,
         a.expires_at,
         a.max_streams
       FROM devices d
@@ -944,6 +946,7 @@ router.get("/device/profile", authJwt, async (req, res) => {
       whmcs_price: whmcsPrice,
       whmcsPrice: whmcsPrice,
       price: whmcsPrice,
+      billing_due_date: device.billing_due_date || null,
       whmcs_next_due_date: device.whmcs_next_due_date || null,
       whmcsNextDueDate: device.whmcs_next_due_date || null,
       next_due_date: device.whmcs_next_due_date || null,

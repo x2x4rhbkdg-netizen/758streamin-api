@@ -1,5 +1,27 @@
 # WHMCS status and database load: November 6, 2026
 
+## Due-date refresh: December 19, 2026
+
+The existing paginated sync now also retains valid WHMCS `nextduedate` values and
+conditionally updates changed billing dates for linked active/suspended devices.
+It reuses the same HTTP responses, lease, batch size and scheduler interval; it
+does not change shared-trial expiry rules or add per-device WHMCS requests.
+Missing or malformed upstream dates do not erase a known billing date.
+
+Device profiles expose `billing_due_date` as `YYYY-MM-DD` with no-store caching.
+Legacy profile date aliases retain their previous representation for older apps.
+Updated apps prefer the calendar-date field and refresh account dates in the
+background (30 seconds while relevant screens are active); transient failures
+retain the last good date. Roku refreshes account screens, not active playback.
+Dashboard polling also includes the billing date. Unrelated dashboard edits no
+longer resubmit an old billing date; explicit edits send a date without UTC conversion.
+
+Deploy the API and dashboard and rebuild/release the app clients. No additional
+database migration is required if the existing scheduler table is already installed.
+WHMCS propagation still follows its configured interval (five minutes by default),
+followed by the next client refresh. A manual Sync WHMCS bypasses that initial wait.
+Production scheduler health and physical-device playback must be checked separately.
+
 ## Deployment
 
 1. Back up the API database and deploy the API code.
@@ -36,7 +58,7 @@ SELECT job_name, next_run_at, last_success_at FROM api_background_jobs;
   sync. Unknown, missing, failed, Cancelled, Terminated and Pending service results
   leave device status unchanged; only confirmed Active/Suspended are mapped.
 - One paginated GetClientsProducts scan serves all linked services; only statuses
-  are retained. No per-device client-profile, credential, plan, notification or
+  and calendar due dates are retained. No per-device client-profile, credential, plan, notification or
   entitlement sync is performed by the lightweight worker. Full manual sync and
   the existing automation route still handle those fields, and now also map Suspended.
 - Writes are grouped and conditional on changed status/billing status, rechecking

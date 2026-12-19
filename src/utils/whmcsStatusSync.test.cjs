@@ -25,7 +25,7 @@ test('WHMCS paginates once per page and ignores unrelated service IDs and creden
 });
 
 function fixture(serviceIds = [10, 20]) {
-  const state = { locked: false, due: true, reads: 0, writes: [], releases: 0, fetches: 0, fail: false, lease: '2030-01-01 00:00:00' };
+  const state = { locked: false, due: true, reads: 0, writes: [], releases: 0, fetches: 0, fail: false, lease: '2030-01-01 00:00:00', products: null };
   const execute = async (sql, params) => {
       if (sql.includes('GET_LOCK')) {
         if (state.locked) return [[{ acquired: 0 }]];
@@ -48,7 +48,7 @@ function fixture(serviceIds = [10, 20]) {
     assert.equal(state.locked, false, 'HTTP must not hold the advisory lock');
     assert.ok(state.releases > 0, 'HTTP must not retain its checked-out connection');
     state.fetches++; if (state.fail) throw new Error('Transport failed');
-    return response({ totalresults: serviceIds.length, products: { product: serviceIds.map((id, i) => ({ id, status: i % 2 ? 'Suspended' : 'Active' })) } });
+    return response({ totalresults: serviceIds.length, products: { product: state.products || serviceIds.map((id, i) => ({ id, status: i % 2 ? 'Suspended' : 'Active' })) } });
   } };
   return { state, options };
 }
@@ -108,4 +108,28 @@ test('a superseded WHMCS worker cannot write device states after its HTTP respon
   };
   const result = await createWhmcsStatusSync(options).run();
   assert.equal(result.changed, 0); assert.equal(state.writes.length, 0);
+});
+
+test('automatic sync updates billing dates for all linked service rows without changing trial expiry', async () => {
+  const { state, options } = fixture();
+  state.products = [{ id: 10, status: 'Active', nextduedate: '2026-12-20' },
+    { id: 20, status: 'Suspended', nextduedate: '2027-01-15' }];
+  await createWhmcsStatusSync(options).run();
+  const dates = state.writes.filter(write => write.sql.includes('SET whmcs_next_due_date='));
+  assert.equal(dates.length, 2);
+  assert.equal(dates[0].params[0], '2026-12-20 00:00:00');
+  assert.equal(dates[1].params[0], '2027-01-15 00:00:00');
+  for (const { sql } of dates) {
+    assert.match(sql, /NOT \(DATE\(whmcs_next_due_date\) <=> \?\)/);
+    assert.match(sql, /next_run_at=\? AND next_run_at>UTC_TIMESTAMP/);
+    assert.doesNotMatch(sql, /trial_expires_at|expires_at|plan_name|device_access/);
+  }
+  assert.equal(state.fetches, 1);
+});
+
+test('malformed or missing dates do not overwrite known billing dates', async () => {
+  const { state, options } = fixture();
+  state.products = [{ id: 10, status: 'Active', nextduedate: '2026-02-31' }, { id: 20, status: 'Suspended' }];
+  await createWhmcsStatusSync(options).run();
+  assert.equal(state.writes.filter(write => write.sql.includes('SET whmcs_next_due_date=')).length, 0);
 });
