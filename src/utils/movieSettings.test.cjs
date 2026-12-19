@@ -28,6 +28,46 @@ test('AllDebrid saves with the existing encrypted account settings and redacts i
   assert.equal((await api.readGlobalMovieSettings()).provider_accounts.AllDebrid.token, 'ad-secret-key');
 });
 
+test('Music is opt-in, reuses global settings, and only exposes the catalog to clients when enabled', async () => {
+  const { api } = fixture();
+  const url = 'https://music.example/catalog.json';
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_enabled, false);
+  await assert.rejects(api.saveGlobalMovieSettings({ music_enabled: true }), { status: 400 });
+  for (const bad of ['http://music.example/catalog.json', 'https://user:secret@music.example/catalog.json', 'https:/bad.example']) {
+    await assert.rejects(api.saveGlobalMovieSettings({ music_catalog_url: bad }), { status: 400 });
+  }
+  await api.saveGlobalMovieSettings({ music_catalog_url: url, music_enabled: true });
+  await api.saveGlobalMovieSettings({ anime_primary_catalog: 'kitsu' });
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, url);
+  await assert.rejects(api.saveMovieSettings(1, { music_enabled: false }), { status: 400 });
+  await api.saveGlobalMovieSettings({ music_enabled: false });
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, undefined);
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_url, url);
+});
+
+test('Music provider preferences persist for admins only without changing the custom catalog', async () => {
+  const { api } = fixture();
+  const url = 'https://music.example/catalog.json';
+  const admin = async () => api.adminGlobalSettings(await api.readGlobalMovieSettings());
+  assert.equal(JSON.stringify((await admin()).music_provider_preferences), '[]');
+  await api.saveGlobalMovieSettings({
+    music_enabled: true, music_catalog_url: url,
+    music_provider_preferences: ['soundcloud', 'youtube_music', 'deezer'],
+  });
+  await api.saveGlobalMovieSettings({ anime_primary_catalog: 'kitsu' });
+  assert.equal(JSON.stringify((await admin()).music_provider_preferences), '["youtube_music","deezer","soundcloud"]');
+  const client = api.publicSettings(await api.readMovieSettings(1));
+  assert.equal(client.music_catalog_url, url);
+  assert.equal(Object.hasOwn(client, 'music_provider_preferences'), false);
+  for (const preferences of ['deezer', [true], ['https://music.example']]) {
+    await assert.rejects(api.saveGlobalMovieSettings({ music_provider_preferences: preferences }), { status: 400 });
+  }
+  await assert.rejects(api.saveMovieSettings(1, { music_provider_preferences: ['deezer'] }), { status: 400 });
+  await api.saveGlobalMovieSettings({ music_provider_preferences: [] });
+  assert.equal(JSON.stringify((await admin()).music_provider_preferences), '[]');
+  assert.equal((await admin()).music_catalog_url, url);
+});
+
 function fixture() {
   const devices = new Map();
   let globalSettings;

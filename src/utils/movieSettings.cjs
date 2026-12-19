@@ -4,10 +4,12 @@ const { normalizeAddons, publicAddons } = require('./stremioAddons.cjs');
 const { normalizeSportsAliases } = require('./sportsChannels.cjs');
 
 const PROVIDERS = ['none', 'Real-Debrid', 'AllDebrid', 'Premiumize', 'EasyDebrid', 'OffCloud', 'Torbox'];
+const MUSIC_PROVIDERS = ['youtube_music', 'deezer', 'soundcloud'];
 const SECRETS = ['tmdb_read_access_token', 'debrid_token', 'trakt_access_token', 'theporndb_token'];
 const ACCESS_KEYS = ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled'];
 const DEFAULTS = Object.freeze({ enabled: false, anime_enabled: false, adult_enabled: false, live_tv_enabled: true, radio_enabled: true, sports_enabled: false, scraper_url: '', secondary_scraper_url: '', provider: 'none', default_provider: 'none',
   anime_primary_catalog: 'anilist', theporndb_enabled: false, adult_use_shared_scrapers: false, sports_broadcaster_aliases: [],
+  music_enabled: false, music_catalog_url: '',
   min_bitrate_mbps: 0, max_bitrate_mbps: 20, hide_phrases: '', auto_select: false, max_links: 10,
   primary_sort: 'quality', primary_sort_direction: 'desc', secondary_sort: 'bitrate', secondary_sort_direction: 'desc',
   auto_select_min_links: 10, auto_select_delay: false, auto_select_delay_seconds: 15,
@@ -54,6 +56,30 @@ function invalid(message) {
 function normalizeSettings(input, previous = {}) {
   if (!input || typeof input !== 'object' || Array.isArray(input)) invalid('Movie settings must be an object');
   const next = { ...DEFAULTS, ...previous };
+  if (Object.hasOwn(input, 'music_provider_preferences')) {
+    const providers = input.music_provider_preferences;
+    if (!Array.isArray(providers) || providers.length > MUSIC_PROVIDERS.length ||
+        providers.some((provider) => !MUSIC_PROVIDERS.includes(provider))) invalid('Invalid music provider preferences');
+    next.music_provider_preferences = MUSIC_PROVIDERS.filter((provider) => providers.includes(provider));
+  }
+  if (Object.hasOwn(input, 'music_enabled')) {
+    if (typeof input.music_enabled !== 'boolean') invalid('Music enabled must be a boolean');
+    next.music_enabled = input.music_enabled;
+  }
+  if (Object.hasOwn(input, 'music_catalog_url')) {
+    if (typeof input.music_catalog_url !== 'string') invalid('Invalid music catalog URL');
+    next.music_catalog_url = input.music_catalog_url.trim();
+    if (next.music_catalog_url) {
+      let url;
+      try { url = new URL(next.music_catalog_url); } catch { invalid('Invalid music catalog URL'); }
+      if (!/^https:\/\/[^/?#]+/i.test(next.music_catalog_url) || next.music_catalog_url.length > 2048 ||
+          /[\s\\]/.test(next.music_catalog_url) || url.protocol !== 'https:' || url.username || url.password) {
+        invalid('Music catalog URL must use HTTPS without embedded credentials');
+      }
+      next.music_catalog_url = url.href;
+    }
+  }
+  if (next.music_enabled && !next.music_catalog_url) invalid('Add a music catalog URL before enabling Music');
   if (Object.hasOwn(input, 'sports_broadcaster_aliases')) next.sports_broadcaster_aliases = normalizeSportsAliases(input.sports_broadcaster_aliases);
   if (Object.hasOwn(input, 'anime_primary_catalog')) {
     if (!['anilist', 'jikan', 'kitsu'].includes(input.anime_primary_catalog)) invalid('Unsupported Anime primary catalog');
@@ -129,6 +155,7 @@ function publicSettings(settings) {
   delete result.scraper_url;
   delete result.secondary_scraper_url;
   delete result.sports_broadcaster_aliases;
+  if (!result.music_enabled) delete result.music_catalog_url;
   result.scraper_configured = Boolean(settings.scraper_url || settings.secondary_scraper_url);
   result.secondary_scraper_configured = Boolean(settings.secondary_scraper_url);
   for (const key of SECRETS) result[`${key}_configured`] = Boolean(settings[key]);
@@ -211,6 +238,8 @@ async function saveGlobalMovieSettings(input) {
 
 function adminGlobalSettings(settings) {
   const result = { ...publicSettings(settings), scraper_url: settings.scraper_url, secondary_scraper_url: settings.secondary_scraper_url,
+    music_catalog_url: settings.music_catalog_url || '',
+    music_provider_preferences: settings.music_provider_preferences || [],
     sports_broadcaster_aliases: settings.sports_broadcaster_aliases || [],
     stremio_addons: publicAddons(settings.stremio_addons).map((addon, index) => ({
       ...addon, manifest_url: settings.stremio_addons[index].manifest_url,
