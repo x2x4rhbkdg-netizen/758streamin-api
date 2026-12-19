@@ -49,3 +49,12 @@ multi-part releases, and converts supported SRT to WebVTT. A matching manually
 registered English sidecar takes priority. Missing matches, unavailable ranges,
 provider limits, and timeouts leave playback unchanged. Automatic lookup has
 bounded concurrency and short-lived in-memory positive and negative caches.
+
+The lookup response also reports `subtitleLookupStatus`. Use
+`fingerprint_unavailable` or `fingerprint_timeout` to identify a failed file
+sample, `no_exact_english_match` for a completed search without a compatible
+English result, and `provider_access_denied`, `provider_limited`,
+`provider_timeout`, or `provider_unavailable` for provider failures.
+`unsupported_subtitle_format` means a match was returned but could not produce
+usable WebVTT. `matched` means a track was returned. The field is diagnostic
+only and contains no provider links, credentials, or raw errors.

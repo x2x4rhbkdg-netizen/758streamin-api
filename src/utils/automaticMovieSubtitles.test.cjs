@@ -30,7 +30,7 @@ test('only a confirmed full English match is fetched and converted without sendi
   assert.equal(movieHash(131072, start, end), '0000000000020003');
   const [a, b] = await Promise.all([provider.find(url), provider.find(url)]);
   assert.deepEqual(a, b);
-  assert.deepEqual(a, [{ language: 'en', label: 'English (OpenSubtitles)', vtt: 'WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nA fixture cue.\n' }]);
+  assert.deepEqual(a, { status: 'matched', subtitleTracks: [{ language: 'en', label: 'English (OpenSubtitles)', vtt: 'WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nA fixture cue.\n' }] });
   assert.equal(calls.length, 5);
   const query = new URL(calls[2].value);
   assert.equal(query.searchParams.get('moviehash'), '0000000000020003');
@@ -45,7 +45,7 @@ test('only a confirmed full English match is fetched and converted without sendi
 test('no compatible range or exact match leaves playback without an automatic track', async () => {
   for (const badRange of [false, true]) {
     const { provider, calls } = fixture([english({ moviehash_match: false })], badRange);
-    assert.deepEqual(await provider.find(url), []);
+    assert.deepEqual(await provider.find(url), { status: badRange ? 'fingerprint_unavailable' : 'no_exact_english_match', subtitleTracks: [] });
     assert.equal(calls.length, badRange ? 2 : 3);
   }
   assert.equal(toWebVtt('WEBVTT\n\nno cues'), null);
@@ -61,4 +61,15 @@ test('short-lived lookup tickets are device-bound and exclude Adult', () => {
   expire();
   assert.equal(provider.readTicket(id, 'device-a'), null);
   assert.equal(createAutomaticSubtitles().issue(url, 'device-a'), null);
+});
+
+test('provider errors are distinct from a successful search with no match', async () => {
+  for (const [httpStatus, expected] of [[401, 'provider_access_denied'], [429, 'provider_limited'], [503, 'provider_unavailable']]) {
+    const client = createAutomaticSubtitles({ apiKey: 'fixture', async read(_value, options) {
+      if (options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
+      if (options.range === 'bytes=-65536') return { buffer: end, headers: { 'content-range': 'bytes 65536-131071/131072' } };
+      throw Object.assign(new Error('private upstream details'), { httpStatus });
+    } });
+    assert.deepEqual(await client.find(url), { status: expected, subtitleTracks: [] });
+  }
 });

@@ -49,7 +49,7 @@ test('subtitle lookup is separate from opening the protected video and rechecks 
   const automatic = {
     issue(url, device, section) { return "fixture"; },
     readTicket(ticket, device) { return ticket === "fixture" && device === 1 ? { url: "https://cdn.example/anime.mp4", section: "anime" } : null; },
-    async find() { calls++; return [{ language: "en", label: "English", vtt: "WEBVTT\n" }]; },
+    async find() { calls++; return { status: 'matched', subtitleTracks: [{ language: "en", label: "English", vtt: "WEBVTT\n" }] }; },
   };
   const api = fixture(settings, automatic);
   const hash = "a".repeat(40);
@@ -68,5 +68,6 @@ test('subtitle lookup is separate from opening the protected video and rechecks 
   const result = await api.getSubtitle({ticket:"fixture"}, 1);
   assert.equal(result.code, 200);
   assert.equal(result.body.subtitleTracks[0].language, "en");
+  assert.equal(result.body.subtitleLookupStatus, 'matched');
   assert.equal(calls, 1);
 });

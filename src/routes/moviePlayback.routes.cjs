@@ -49,7 +49,8 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
   try {
     const settings = await readMovieSettings(req.device.device_id);
     requireCatalogAccess(settings, record.section);
-    return res.json({ subtitleTracks: await automaticSubtitles.find(record.url) });
+    const lookup = await automaticSubtitles.find(record.url);
+    return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status });
   } catch (error) {
     return res.status(error.status || 502).json({ error: 'Subtitle lookup unavailable' });
   }
