@@ -6,10 +6,10 @@ const { normalizeSportsAliases } = require('./sportsChannels.cjs');
 const PROVIDERS = ['none', 'Real-Debrid', 'AllDebrid', 'Premiumize', 'EasyDebrid', 'OffCloud', 'Torbox'];
 const MUSIC_PROVIDERS = ['youtube_music', 'deezer', 'soundcloud'];
 const SECRETS = ['tmdb_read_access_token', 'debrid_token', 'trakt_access_token', 'theporndb_token'];
-const ACCESS_KEYS = ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled'];
+const ACCESS_KEYS = ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled', 'music_excluded'];
 const DEFAULTS = Object.freeze({ enabled: false, anime_enabled: false, adult_enabled: false, live_tv_enabled: true, radio_enabled: true, sports_enabled: false, scraper_url: '', secondary_scraper_url: '', provider: 'none', default_provider: 'none',
   anime_primary_catalog: 'anilist', theporndb_enabled: false, adult_use_shared_scrapers: false, sports_broadcaster_aliases: [],
-  music_enabled: false, music_catalog_url: '',
+  music_enabled: false, music_catalog_url: '', music_excluded: false,
   min_bitrate_mbps: 0, max_bitrate_mbps: 20, hide_phrases: '', auto_select: false, max_links: 10,
   primary_sort: 'quality', primary_sort_direction: 'desc', secondary_sort: 'bitrate', secondary_sort_direction: 'desc',
   auto_select_min_links: 10, auto_select_delay: false, auto_select_delay_seconds: 15,
@@ -177,7 +177,7 @@ async function readStoredDeviceSettings(deviceId) {
 async function saveMovieSettings(deviceId, input) {
   if (!input || typeof input !== 'object' || Array.isArray(input) ||
       !Object.keys(input).length || Object.keys(input).some((key) => !ACCESS_KEYS.includes(key) || typeof input[key] !== 'boolean')) {
-    invalid('Device access accepts only enabled, anime_enabled, adult_enabled, live_tv_enabled, radio_enabled and sports_enabled booleans');
+    invalid('Device access accepts only enabled, anime_enabled, adult_enabled, live_tv_enabled, radio_enabled, sports_enabled and music_excluded booleans');
   }
   const settings = normalizeSettings(input, await readStoredDeviceSettings(deviceId));
   await pool.execute(`INSERT INTO device_movie_settings (device_id, settings_enc) VALUES (?, ?)
@@ -188,7 +188,7 @@ async function saveMovieSettings(deviceId, input) {
 
 function deviceAccess(settings) {
   return { enabled: settings.enabled === true, anime_enabled: settings.anime_enabled === true, adult_enabled: settings.adult_enabled === true, live_tv_enabled: settings.live_tv_enabled !== false,
-    radio_enabled: settings.radio_enabled !== false, sports_enabled: settings.sports_enabled === true };
+    radio_enabled: settings.radio_enabled !== false, sports_enabled: settings.sports_enabled === true, music_excluded: settings.music_excluded === true };
 }
 
 async function readDeviceMovieAccess(deviceId) {
@@ -252,7 +252,7 @@ async function readMovieSettings(deviceId) {
   const [globalSettings, access] = await Promise.all([
     readGlobalMovieSettings(), readDeviceMovieAccess(deviceId),
   ]);
-  return { ...globalSettings, ...access };
+  return { ...globalSettings, ...access, music_enabled: globalSettings.music_enabled === true && !access.music_excluded };
 }
 
 module.exports = { DEFAULTS, normalizeSettings, publicSettings, readMovieSettings, saveMovieSettings,

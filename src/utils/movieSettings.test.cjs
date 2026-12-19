@@ -68,6 +68,27 @@ test('Music provider preferences persist for admins only without changing the cu
   assert.equal((await admin()).music_catalog_url, url);
 });
 
+test('Music exclusion is independent per device, persists and cannot enable globally disabled Music', async () => {
+  const { api } = fixture();
+  const url = 'https://music.example/catalog.json';
+  assert.equal((await api.readDeviceMovieAccess(1)).music_excluded, false);
+  await api.saveGlobalMovieSettings({ music_enabled: true, music_catalog_url: url });
+  await api.saveMovieSettings(1, { music_excluded: true });
+  await api.saveMovieSettings(1, { radio_enabled: false });
+  const excluded = api.publicSettings(await api.readMovieSettings(1));
+  assert.equal(excluded.music_enabled, false);
+  assert.equal(excluded.music_catalog_url, undefined);
+  assert.equal((await api.readDeviceMovieAccess(1)).music_excluded, true);
+  assert.equal((await api.readMovieSettings(2)).music_enabled, true);
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_enabled, true);
+  await api.saveMovieSettings(1, { music_excluded: false });
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, url);
+  await api.saveGlobalMovieSettings({ music_enabled: false });
+  assert.equal((await api.readMovieSettings(1)).music_enabled, false);
+  await assert.rejects(api.saveMovieSettings(1, { music_excluded: 'true' }), { status: 400 });
+  await assert.rejects(api.saveGlobalMovieSettings({ music_excluded: true }), { status: 400 });
+});
+
 function fixture() {
   const devices = new Map();
   let globalSettings;
@@ -254,7 +275,7 @@ test('legacy per-device configuration is ignored without deleting existing recor
   devices.set(1, vault.encryptString(JSON.stringify({ enabled: true, provider: 'Real-Debrid', debrid_token: 'legacy' })));
   await api.saveGlobalMovieSettings({ provider: 'Torbox', debrid_token: 'shared' });
   assert.equal((await api.readMovieSettings(1)).debrid_token, 'shared');
-  assert.deepEqual(Object.keys(await api.readDeviceMovieAccess(1)), ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled']);
+  assert.deepEqual(Object.keys(await api.readDeviceMovieAccess(1)), ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled', 'music_excluded']);
   await api.saveMovieSettings(1, { enabled: false });
   assert.equal(JSON.parse(vault.decryptString(devices.get(1))).debrid_token, 'legacy');
 });
