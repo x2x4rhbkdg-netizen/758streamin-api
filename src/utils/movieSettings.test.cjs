@@ -108,7 +108,22 @@ test('Music exclusion is independent per device, persists and cannot enable glob
   await assert.rejects(api.saveGlobalMovieSettings({ music_excluded: true }), { status: 400 });
 });
 
-function fixture() {
+test('Jamendo is the opt-in default source without replacing custom feeds or changing device access', async () => {
+  const { api } = fixture({ jamendo: true });
+  const url = 'https://catalog.example/music.json';
+  const read = async (id) => api.publicSettings(await api.readMovieSettings(id));
+  assert.equal((await read(1)).music_catalog_url, undefined);
+  await api.saveGlobalMovieSettings({ music_enabled: true });
+  assert.equal((await read(1)).music_catalog_url, require('./jamendoMusicCatalog.cjs').jamendoMusicCatalogUrl());
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'jamendo');
+  await api.saveMovieSettings(1, { music_excluded: true });
+  assert.equal((await read(1)).music_catalog_url, undefined);
+  await api.saveGlobalMovieSettings({ music_catalog_url: url });
+  assert.equal((await read(2)).music_catalog_url, url);
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'custom');
+});
+
+function fixture({ jamendo = false } = {}) {
   const devices = new Map();
   let globalSettings;
   let missingTables = false;
@@ -134,6 +149,9 @@ function fixture() {
       if (name === './stremioAddons.cjs') return require('./stremioAddons.cjs');
       if (name === './sportsChannels.cjs') return require('./sportsChannels.cjs');
       if (name === './starterMusicCatalog.cjs') return require('./starterMusicCatalog.cjs');
+      if (name === './jamendoMusicCatalog.cjs') return {
+        ...require('./jamendoMusicCatalog.cjs'), jamendoClientId: () => jamendo ? 'test-only-client' : '',
+      };
       throw new Error(`Unexpected dependency: ${name}`);
     },
   });

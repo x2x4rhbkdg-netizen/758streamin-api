@@ -19,16 +19,18 @@ const catalog = {
   })),
 };
 
-function starterMusicCatalogUrl() {
+function publicMusicCatalogUrl(path) {
   const base = new URL(process.env.MUSIC_CATALOG_BASE_URL || 'https://api.758streamin.com');
   if (base.protocol !== 'https:' || base.username || base.password) {
     throw new Error('MUSIC_CATALOG_BASE_URL must use HTTPS without embedded credentials');
   }
-  return new URL(catalogPath, base).href;
+  return new URL(path, base).href;
 }
+
+const starterMusicCatalogUrl = () => publicMusicCatalogUrl(catalogPath);
 
 function sendStarterMusicCatalog(_req, res) {
   return res.set('Cache-Control', 'public, max-age=3600').json(catalog);
 }
 
-module.exports = { catalogPath, sendStarterMusicCatalog, starterMusicCatalogUrl };
+module.exports = { catalogPath, publicMusicCatalogUrl, sendStarterMusicCatalog, starterMusicCatalogUrl };

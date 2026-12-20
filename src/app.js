@@ -109,6 +109,8 @@ app.options("*", cors(corsOptionsDelegate));
 app.get("/health", require('./utils/health.cjs').createHealthHandler({ pool }));
 const { catalogPath, sendStarterMusicCatalog } = require('./utils/starterMusicCatalog.cjs');
 app.get(catalogPath, sendStarterMusicCatalog);
+const { jamendoCatalogPath, createJamendoCatalogHandler } = require('./utils/jamendoMusicCatalog.cjs');
+app.get(jamendoCatalogPath, createJamendoCatalogHandler());
 
 /** =========================================
  *  ROOT
