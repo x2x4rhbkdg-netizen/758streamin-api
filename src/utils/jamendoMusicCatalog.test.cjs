@@ -112,5 +112,27 @@ test('searches by relevance, hydrates album matches, and returns singles and emp
   assert.equal(songs.body.tracks[0].album_id, undefined);
   assert.deepEqual((await handler({ query: { q: 'no match' } }, response())).body, { version: 1, tracks: [], next_offset: null });
   assert.equal((await handler({ query: { q: ['jazz'] } }, response())).statusCode, 400);
-  assert.equal((await handler({ query: { offset: '9999' } }, response())).statusCode, 400);
+  assert.equal((await handler({ query: { offset: '9007199254740992' } }, response())).statusCode, 400);
+  assert.equal((await handler({ query: { view: 'songs', offset: '2424' } }, response())).statusCode, 400);
+});
+
+test('continues album browsing past the old cap and accepts five-digit offsets', async () => {
+  const offsets = [];
+  const handler = createJamendoCatalogHandler({ getClientId: () => key, fetcher: async url => {
+    if (url.pathname === '/v3.0/albums/') {
+      const offset = Number(url.searchParams.get('offset'));
+      offsets.push(offset);
+      const results = offset === 10008 ? [] : Array.from({ length: 8 }, (_, i) => ({ id: i + 10 }));
+      return Response.json({ headers: { status: 'success' }, results });
+    }
+    return success();
+  } });
+  for (const offset of [2400, 2408, 10000]) {
+    const output = await handler({ query: { offset: String(offset) } }, response());
+    assert.equal(output.statusCode, 200);
+    assert.equal(output.body.next_offset, offset + 8);
+  }
+  const end = await handler({ query: { offset: '10008' } }, response());
+  assert.deepEqual(end.body, { version: 1, tracks: [], next_offset: null });
+  assert.deepEqual(offsets, [2400, 2408, 10000, 10008]);
 });

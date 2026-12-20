@@ -5,7 +5,7 @@ const SUCCESS_TTL_MS = 300000;
 const ERROR_TTL_MS = 30000;
 const MAX_BYTES = 1024 * 1024;
 const MAX_TRACKS = 200;
-const MAX_OFFSET = 2400;
+const MAX_SONG_OFFSET = 2400;
 const MAX_CACHE = 128;
 const MAX_PENDING = 8;
 
@@ -116,9 +116,11 @@ async function fetchJamendoCatalog(clientId, { query, view, offset }, fetcher) {
     const byId = new Map(details.map(album => [number(album?.id), album]));
     albums = ids.map(id => byId.get(id));
   }
+  const next = offset + limit;
   return {
     version: 1, tracks: mapJamendoCatalog(albums, clientId, songs),
-    next_offset: results.length >= limit && offset + limit <= MAX_OFFSET ? offset + limit : null,
+    next_offset: results.length >= limit && Number.isSafeInteger(next) &&
+      (!songs || next <= MAX_SONG_OFFSET) ? next : null,
   };
 }
 
@@ -130,13 +132,14 @@ function createJamendoCatalogHandler({ getClientId = jamendoClientId, fetcher = 
     const key = getClientId();
     if (!key) return res.set('Cache-Control', 'no-store').status(404).json({ error: 'Jamendo is not configured' });
     const { q = '', view = 'albums', offset = '0' } = req.query || {};
+    const start = typeof offset === 'string' && /^\d{1,16}$/.test(offset) ? Number(offset) : NaN;
     if (typeof q !== 'string' || q.length > 100 || /[\u0000-\u001f\u007f]/.test(q) ||
-        !['albums', 'songs'].includes(view) || typeof offset !== 'string' ||
-        !/^\d{1,4}$/.test(offset) || Number(offset) > MAX_OFFSET) {
+        !['albums', 'songs'].includes(view) || !Number.isSafeInteger(start) ||
+        (view === 'songs' && start > MAX_SONG_OFFSET)) {
       return res.set('Cache-Control', 'no-store').status(400).json({ error: 'Invalid catalog query' });
     }
     if (key !== currentKey) { cache.clear(); currentKey = key; }
-    const options = { query: q.trim().replace(/\s+/g, ' '), view, offset: Number(offset) };
+    const options = { query: q.trim().replace(/\s+/g, ' '), view, offset: start };
     const cacheKey = JSON.stringify(options);
     let entry = cache.get(cacheKey);
     if (!entry || (!entry.pending && entry.expires <= now())) {
