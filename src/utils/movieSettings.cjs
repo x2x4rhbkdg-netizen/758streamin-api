@@ -2,6 +2,7 @@ const { pool } = require('../db/pool.cjs');
 const { encryptString, decryptString } = require('./cryptoVault.cjs');
 const { normalizeAddons, publicAddons } = require('./stremioAddons.cjs');
 const { normalizeSportsAliases } = require('./sportsChannels.cjs');
+const { starterMusicCatalogUrl } = require('./starterMusicCatalog.cjs');
 
 const PROVIDERS = ['none', 'Real-Debrid', 'AllDebrid', 'Premiumize', 'EasyDebrid', 'OffCloud', 'Torbox'];
 const MUSIC_PROVIDERS = ['youtube_music', 'deezer', 'soundcloud'];
@@ -79,7 +80,6 @@ function normalizeSettings(input, previous = {}) {
       next.music_catalog_url = url.href;
     }
   }
-  if (next.music_enabled && !next.music_catalog_url) invalid('Add a music catalog URL before enabling Music');
   if (Object.hasOwn(input, 'sports_broadcaster_aliases')) next.sports_broadcaster_aliases = normalizeSportsAliases(input.sports_broadcaster_aliases);
   if (Object.hasOwn(input, 'anime_primary_catalog')) {
     if (!['anilist', 'jikan', 'kitsu'].includes(input.anime_primary_catalog)) invalid('Unsupported Anime primary catalog');
@@ -156,6 +156,7 @@ function publicSettings(settings) {
   delete result.secondary_scraper_url;
   delete result.sports_broadcaster_aliases;
   if (!result.music_enabled) delete result.music_catalog_url;
+  else if (!result.music_catalog_url) result.music_catalog_url = starterMusicCatalogUrl();
   result.scraper_configured = Boolean(settings.scraper_url || settings.secondary_scraper_url);
   result.secondary_scraper_configured = Boolean(settings.secondary_scraper_url);
   for (const key of SECRETS) result[`${key}_configured`] = Boolean(settings[key]);
@@ -239,6 +240,7 @@ async function saveGlobalMovieSettings(input) {
 function adminGlobalSettings(settings) {
   const result = { ...publicSettings(settings), scraper_url: settings.scraper_url, secondary_scraper_url: settings.secondary_scraper_url,
     music_catalog_url: settings.music_catalog_url || '',
+    music_catalog_source: settings.music_catalog_url ? 'custom' : 'starter',
     music_provider_preferences: settings.music_provider_preferences || [],
     sports_broadcaster_aliases: settings.sports_broadcaster_aliases || [],
     stremio_addons: publicAddons(settings.stremio_addons).map((addon, index) => ({

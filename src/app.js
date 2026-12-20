@@ -107,6 +107,8 @@ const corsOptionsDelegate = (req, cb) => {
 app.use(cors(corsOptionsDelegate));
 app.options("*", cors(corsOptionsDelegate));
 app.get("/health", require('./utils/health.cjs').createHealthHandler({ pool }));
+const { catalogPath, sendStarterMusicCatalog } = require('./utils/starterMusicCatalog.cjs');
+app.get(catalogPath, sendStarterMusicCatalog);
 
 /** =========================================
  *  ROOT

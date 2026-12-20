@@ -32,7 +32,15 @@ test('Music is opt-in, reuses global settings, and only exposes the catalog to c
   const { api } = fixture();
   const url = 'https://music.example/catalog.json';
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_enabled, false);
-  await assert.rejects(api.saveGlobalMovieSettings({ music_enabled: true }), { status: 400 });
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'starter');
+  await api.saveGlobalMovieSettings({ music_enabled: true });
+  const starter = api.publicSettings(await api.readMovieSettings(1));
+  assert.equal(starter.music_enabled, true);
+  assert.equal(starter.music_catalog_url, require('./starterMusicCatalog.cjs').starterMusicCatalogUrl());
+  assert.equal((await api.readGlobalMovieSettings()).music_catalog_url, '');
+  await api.saveMovieSettings(1, { music_excluded: true });
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, undefined);
+  await api.saveMovieSettings(1, { music_excluded: false });
   for (const bad of ['http://music.example/catalog.json', 'https://user:secret@music.example/catalog.json', 'https:/bad.example']) {
     await assert.rejects(api.saveGlobalMovieSettings({ music_catalog_url: bad }), { status: 400 });
   }
@@ -43,6 +51,7 @@ test('Music is opt-in, reuses global settings, and only exposes the catalog to c
   await api.saveGlobalMovieSettings({ music_enabled: false });
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, undefined);
   assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_url, url);
+  assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'custom');
 });
 
 test('Music provider preferences persist for admins only without changing the custom catalog', async () => {
@@ -66,6 +75,16 @@ test('Music provider preferences persist for admins only without changing the cu
   await api.saveGlobalMovieSettings({ music_provider_preferences: [] });
   assert.equal(JSON.stringify((await admin()).music_provider_preferences), '[]');
   assert.equal((await admin()).music_catalog_url, url);
+});
+
+test('An enabled Music service returns to the starter catalog when its custom catalog is cleared', async () => {
+  const { api } = fixture();
+  await api.saveGlobalMovieSettings({ music_enabled: true, music_catalog_url: 'https://music.example/catalog.json' });
+  const cleared = await api.saveGlobalMovieSettings({ music_catalog_url: '' });
+  assert.equal(cleared.music_enabled, true);
+  assert.equal(api.adminGlobalSettings(cleared).music_catalog_url, '');
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url,
+    require('./starterMusicCatalog.cjs').starterMusicCatalogUrl());
 });
 
 test('Music exclusion is independent per device, persists and cannot enable globally disabled Music', async () => {
@@ -114,6 +133,7 @@ function fixture() {
       if (name === './cryptoVault.cjs') return vault;
       if (name === './stremioAddons.cjs') return require('./stremioAddons.cjs');
       if (name === './sportsChannels.cjs') return require('./sportsChannels.cjs');
+      if (name === './starterMusicCatalog.cjs') return require('./starterMusicCatalog.cjs');
       throw new Error(`Unexpected dependency: ${name}`);
     },
   });
