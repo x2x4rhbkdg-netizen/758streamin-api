@@ -27,13 +27,16 @@ test('uses the official album API and only returns native play URLs and credits'
   let calls = 0;
   const handler = createJamendoCatalogHandler({ getClientId: () => key, fetcher: async (url, init) => {
     calls++;
-    assert.equal(url.origin + url.pathname, 'https://api.jamendo.com/v3.0/albums/tracks/');
+    assert.equal(url.origin, 'https://api.jamendo.com');
     assert.equal(url.searchParams.get('client_id'), key);
     assert.equal(init.redirect, 'error');
+    if (url.pathname === '/v3.0/albums/') return Response.json({ headers: { status: 'success' }, results: [{ id: '10' }] });
+    assert.equal(url.pathname, '/v3.0/albums/tracks/');
+    assert.equal(url.searchParams.get('id'), '10');
     return success();
   } });
   const [output] = await Promise.all([handler({}, response()), handler({}, response())]);
-  assert.equal(calls, 1);
+  assert.equal(calls, 2);
   assert.equal(output.statusCode, 200);
   assert.equal(output.body.version, 1);
   assert.equal(output.body.tracks.length, 1);
@@ -64,4 +67,50 @@ test('missing and rejected credentials fail without exposing upstream details', 
   assert.equal(calls, 1);
   clock = 31000;
   assert.equal((await handler({}, response())).statusCode, 200);
+});
+
+test('pages on upstream album IDs, preserving ranking, and caches queries separately', async () => {
+  const calls = [];
+  const handler = createJamendoCatalogHandler({ getClientId: () => key, fetcher: async url => {
+    const offset = Number(url.searchParams.get('offset'));
+    calls.push(url.pathname);
+    if (url.pathname === '/v3.0/albums/') {
+      return Response.json({ headers: { status: 'success' }, results: Array.from({ length: offset ? 1 : 8 }, (_, i) => ({ id: 100 + offset + i })) });
+    }
+    const ids = url.searchParams.get('id').split('+').reverse();
+    return Response.json({ headers: { status: 'success' }, results: ids.map(id => ({
+      id, name: `Album ${id}`, artist_name: 'Artist', tracks: [{ id, name: 'Track', audio }],
+    })) });
+  } });
+  const first = await handler({}, response());
+  const second = await handler({ query: { offset: '8' } }, response());
+  assert.equal(first.body.next_offset, 8);
+  assert.equal(first.body.tracks[0].album, 'Album 100');
+  assert.equal(second.body.next_offset, null);
+  assert.equal(second.body.tracks[0].album, 'Album 108');
+  await handler({}, response());
+  assert.equal(calls.length, 4);
+});
+
+test('searches by relevance, hydrates album matches, and returns singles and empty results', async () => {
+  const handler = createJamendoCatalogHandler({ getClientId: () => key, fetcher: async url => {
+    if (url.pathname === '/v3.0/albums/tracks/') {
+      assert.equal(url.searchParams.get('id'), '10');
+      return success();
+    }
+    assert.equal(url.pathname, '/v3.0/tracks/');
+    assert.equal(url.searchParams.get('order'), 'relevance');
+    const term = url.searchParams.get('search');
+    const results = term === 'no match' ? [] : url.searchParams.has('groupby')
+      ? [{ album_id: '10' }]
+      : [{ id: '54', name: 'Single', artist_name: 'Artist', audio }];
+    return Response.json({ headers: { status: 'success' }, results });
+  } });
+  assert.equal((await handler({ query: { q: ' jazz ' } }, response())).body.tracks[0].album, 'Album');
+  const songs = await handler({ query: { q: 'jazz', view: 'songs' } }, response());
+  assert.equal(songs.body.tracks[0].title, 'Single');
+  assert.equal(songs.body.tracks[0].album_id, undefined);
+  assert.deepEqual((await handler({ query: { q: 'no match' } }, response())).body, { version: 1, tracks: [], next_offset: null });
+  assert.equal((await handler({ query: { q: ['jazz'] } }, response())).statusCode, 400);
+  assert.equal((await handler({ query: { offset: '9999' } }, response())).statusCode, 400);
 });
