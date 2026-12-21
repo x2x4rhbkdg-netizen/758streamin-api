@@ -75,7 +75,8 @@ test('pages on upstream album IDs, preserving ranking, and caches queries separa
     const offset = Number(url.searchParams.get('offset'));
     calls.push(url.pathname);
     if (url.pathname === '/v3.0/albums/') {
-      return Response.json({ headers: { status: 'success' }, results: Array.from({ length: offset ? 1 : 8 }, (_, i) => ({ id: 100 + offset + i })) });
+      assert.equal(url.searchParams.get('limit'), '18');
+      return Response.json({ headers: { status: 'success' }, results: Array.from({ length: offset ? 1 : 18 }, (_, i) => ({ id: 100 + offset + i })) });
     }
     const ids = url.searchParams.get('id').split('+').reverse();
     return Response.json({ headers: { status: 'success' }, results: ids.map(id => ({
@@ -83,11 +84,12 @@ test('pages on upstream album IDs, preserving ranking, and caches queries separa
     })) });
   } });
   const first = await handler({}, response());
-  const second = await handler({ query: { offset: '8' } }, response());
-  assert.equal(first.body.next_offset, 8);
+  const second = await handler({ query: { offset: '18' } }, response());
+  assert.equal(first.body.next_offset, 18);
+  assert.equal(first.body.tracks.length, 18);
   assert.equal(first.body.tracks[0].album, 'Album 100');
   assert.equal(second.body.next_offset, null);
-  assert.equal(second.body.tracks[0].album, 'Album 108');
+  assert.equal(second.body.tracks[0].album, 'Album 118');
   await handler({}, response());
   assert.equal(calls.length, 4);
 });
@@ -122,17 +124,17 @@ test('continues album browsing past the old cap and accepts five-digit offsets',
     if (url.pathname === '/v3.0/albums/') {
       const offset = Number(url.searchParams.get('offset'));
       offsets.push(offset);
-      const results = offset === 10008 ? [] : Array.from({ length: 8 }, (_, i) => ({ id: i + 10 }));
+      const results = offset === 10018 ? [] : Array.from({ length: 18 }, (_, i) => ({ id: i + 10 }));
       return Response.json({ headers: { status: 'success' }, results });
     }
     return success();
   } });
-  for (const offset of [2400, 2408, 10000]) {
+  for (const offset of [2400, 2418, 10000]) {
     const output = await handler({ query: { offset: String(offset) } }, response());
     assert.equal(output.statusCode, 200);
-    assert.equal(output.body.next_offset, offset + 8);
+    assert.equal(output.body.next_offset, offset + 18);
   }
-  const end = await handler({ query: { offset: '10008' } }, response());
+  const end = await handler({ query: { offset: '10018' } }, response());
   assert.deepEqual(end.body, { version: 1, tracks: [], next_offset: null });
-  assert.deepEqual(offsets, [2400, 2408, 10000, 10008]);
+  assert.deepEqual(offsets, [2400, 2418, 10000, 10018]);
 });

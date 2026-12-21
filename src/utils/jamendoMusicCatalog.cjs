@@ -5,6 +5,7 @@ const SUCCESS_TTL_MS = 300000;
 const ERROR_TTL_MS = 30000;
 const MAX_BYTES = 1024 * 1024;
 const MAX_TRACKS = 200;
+const ALBUM_PAGE_SIZE = 18;
 const MAX_SONG_OFFSET = 2400;
 const MAX_CACHE = 128;
 const MAX_PENDING = 8;
@@ -92,7 +93,7 @@ async function fetchResults(path, clientId, params, fetcher, signal) {
 async function fetchJamendoCatalog(clientId, { query, view, offset }, fetcher) {
   const signal = AbortSignal.timeout(8000);
   const songs = view === 'songs';
-  const limit = songs ? 24 : 8;
+  const limit = songs ? 24 : ALBUM_PAGE_SIZE;
   const page = { limit, offset };
   const search = { search: query, order: 'relevance' };
   const ranked = { order: 'popularity_week' };
