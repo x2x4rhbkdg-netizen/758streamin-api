@@ -118,3 +118,9 @@ A successful response has `subtitleLookupStatus: "release_matched"`. When
 fallback is attempted, `subtitleReleaseStatus` reports its outcome independently
 of the exact-file result. Existing source capabilities created before this
 change may need a fresh source search to carry the discovery release.
+
+OpenSubtitles search redirects are followed only when they stay on the same API
+origin and subtitle search endpoint with unchanged filters. The API key is
+never forwarded to a redirected download host. A failed release lookup can
+include `subtitleReleaseFailure` with an allowlisted stage, reason, and optional
+HTTP status; no provider response bodies, URLs, or credentials are exposed.

@@ -13,8 +13,24 @@ const PROVIDER_MS = 7_000;
 const API = 'https://api.opensubtitles.com/api/v1';
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 const result = (status, subtitleTracks = []) => ({ status, subtitleTracks });
+const providerError = (code, httpStatus) => Object.assign(new Error(code), { code, httpStatus });
 
-async function readHttps(value, { signal, max, range, allowHost = () => true, method = 'GET', headers = {}, body, redirects = 0 }) {
+function allowSearchRedirect(from, to) {
+  if (from.origin !== to.origin || to.origin !== new URL(API).origin ||
+      to.pathname.replace(/\/$/, '') !== '/api/v1/subtitles' || to.username || to.password) return false;
+  // The credential may follow this endpoint only, not a CDN, and the search must retain its scope.
+  const ordered = params => JSON.stringify([...params.entries()].filter(([key]) => key !== 'page').sort());
+  return ordered(from.searchParams) === ordered(to.searchParams) &&
+    (from.searchParams.get('page') || '1') === (to.searchParams.get('page') || '1') &&
+    to.searchParams.getAll('page').length <= 1;
+}
+
+function providerJson(reply) {
+  try { return JSON.parse(reply.buffer.toString('utf8')); }
+  catch { throw providerError('invalid_provider_json'); }
+}
+
+async function readHttps(value, { signal, max, range, allowHost = () => true, method = 'GET', headers = {}, body, redirects = 0, allowAuthenticatedRedirect }) {
   const url = new URL(value);
   if (url.protocol !== 'https:' || url.username || url.password || url.port || url.href.length > 12000 || !allowHost(url.hostname)) {
     throw new Error('Unsupported subtitle lookup destination');
@@ -31,8 +47,14 @@ async function readHttps(value, { signal, max, range, allowHost = () => true, me
       if (redirectCodes.has(response.statusCode) && redirects > 0 && response.headers.location) {
         response.destroy();
         try {
-          // Redirects are used only for unauthenticated media samples and downloads.
-          resolve(readHttps(new URL(response.headers.location, url).href, { signal, max, range, allowHost, redirects: redirects - 1 }));
+          const next = new URL(response.headers.location, url);
+          if (allowAuthenticatedRedirect && (method !== 'GET' || !allowAuthenticatedRedirect(url, next))) {
+            return reject(providerError('provider_redirect_rejected', response.statusCode));
+          }
+          resolve(readHttps(next.href, {
+            signal, max, range, allowHost, redirects: redirects - 1, allowAuthenticatedRedirect,
+            headers: allowAuthenticatedRedirect ? headers : {},
+          }));
         } catch (error) { reject(error); }
         return;
       }
@@ -40,7 +62,9 @@ async function readHttps(value, { signal, max, range, allowHost = () => true, me
       if (response.statusCode !== (range ? 206 : 200) || (encoding && encoding !== 'identity') ||
           Number(response.headers['content-length']) > max) {
         response.destroy();
-        reject(Object.assign(new Error('Subtitle lookup response unavailable'), { httpStatus: response.statusCode }));
+        const reason = response.statusCode !== (range ? 206 : 200) ? 'provider_http_error' :
+          (encoding && encoding !== 'identity') ? 'provider_response_encoding' : 'provider_response_limit';
+        reject(providerError(reason, response.statusCode));
         return;
       }
       const chunks = [];
@@ -48,7 +72,7 @@ async function readHttps(value, { signal, max, range, allowHost = () => true, me
       response.on('data', (chunk) => {
         size += chunk.length;
         if (size > max) {
-          response.destroy(new Error('Subtitle lookup response exceeds its limit'));
+          response.destroy(providerError('provider_response_limit'));
           return;
         }
         chunks.push(chunk);
@@ -165,11 +189,14 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
     if (hit) return hit;
     if (providerJobs.has(key)) return providerJobs.get(key);
     if (providerCooldown > now()) return result('provider_limited');
+    let stage = 'search';
     const job = (async () => {
       const headers = { 'Api-Key': apiKey, 'User-Agent': agent, Accept: 'application/json' };
       const search = async query => {
-        const reply = await read(`${API}/subtitles?${query}`, { signal, max: 512 * 1024, headers });
-        return JSON.parse(reply.buffer.toString('utf8'));
+        const reply = await read(`${API}/subtitles?${query}`, {
+          signal, max: 512 * 1024, headers, redirects: 2, allowAuthenticatedRedirect: allowSearchRedirect,
+        });
+        return providerJson(reply);
       };
       const { fileId, status } = await choose(search);
       if (!fileId) {
@@ -177,12 +204,15 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         remember(providerCache, key, miss, 10 * 60_000);
         return miss;
       }
+      stage = 'download_link';
       const download = await read(`${API}/download`, {
         signal, max: 16 * 1024, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
         body: JSON.stringify({ file_id: fileId }),
       });
-      const info = JSON.parse(download.buffer.toString('utf8'));
+      const info = providerJson(download);
+      if (typeof info?.link !== 'string') throw providerError('invalid_provider_response');
       if (info.remaining === 0) providerCooldown = now() + 60 * 60_000;
+      stage = 'subtitle_file';
       const file = await read(info.link, { signal, max: MAX_TEXT, allowHost: openSubtitlesHost, redirects: 2 });
       const vtt = toWebVtt(file.buffer.toString('utf8'));
       const label = matchStatus === 'release_matched' ? 'English (OpenSubtitles release match)' : 'English (OpenSubtitles)';
@@ -191,12 +221,17 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       remember(providerCache, key, outcome, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
       return outcome;
     })().catch((error) => {
-      if (error.httpStatus === 429) {
-        providerCooldown = now() + 60_000;
-        return result('provider_limited');
-      }
-      if ([401, 403].includes(error.httpStatus)) return result('provider_access_denied');
-      return result(signal.aborted ? 'provider_timeout' : 'provider_unavailable');
+      if (error.httpStatus === 429) providerCooldown = now() + 60_000;
+      const status = error.httpStatus === 429 ? 'provider_limited' :
+        [401, 403].includes(error.httpStatus) && stage !== 'subtitle_file' ? 'provider_access_denied' :
+        signal.aborted ? 'provider_timeout' : 'provider_unavailable';
+      if (matchStatus !== 'release_matched') return result(status);
+      const reason = ['invalid_provider_json', 'invalid_provider_response', 'provider_http_error',
+        'provider_redirect_rejected', 'provider_response_encoding', 'provider_response_limit'].includes(error.code)
+        ? error.code : signal.aborted ? 'timeout' : error.httpStatus ? 'provider_http_error' : 'transport_error';
+      const httpStatus = Number.isInteger(error.httpStatus) && error.httpStatus >= 300 && error.httpStatus <= 599
+        ? error.httpStatus : undefined;
+      return { ...result(status), failure: { stage, reason, ...(httpStatus ? { httpStatus } : {}) } };
     }).finally(() => providerJobs.delete(key));
     providerJobs.set(key, job);
     return job;
@@ -260,9 +295,10 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
             ['no_exact_english_match', 'fingerprint_timeout', 'fingerprint_unavailable'].includes(exact.status)) {
           const fallback = await providerLookup(`release:${releaseKey}`, providerSignal,
             search => findEpisodeRelease(episodeRelease, search), 'release_matched');
-          outcome = { ...(fallback.subtitleTracks.length ? fallback : exact), releaseStatus: fallback.status };
+          outcome = { ...(fallback.subtitleTracks.length ? fallback : exact), releaseStatus: fallback.status,
+            ...(fallback.failure ? { releaseFailure: fallback.failure } : {}) };
         }
-        const ttl = outcome.subtitleTracks.length ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' ? 10 * 60_000 : 30_000;
+        const ttl = outcome.subtitleTracks.length ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' && !outcome.releaseFailure ? 10 * 60_000 : 30_000;
         remember(cached, key, outcome, ttl);
         return outcome;
       })();

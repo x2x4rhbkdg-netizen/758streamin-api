@@ -94,15 +94,26 @@ async function findEpisodeRelease(source, search) {
     ...(source.tmdb ? { parent_tmdb_id: source.tmdb } : { parent_imdb_id: source.imdb }),
   });
   const ids = new Set();
-  let page = 1, totalPages;
+  let page = 1, totalPages, totalCount, rowsRead = 0;
   do {
     query.set('page', String(page));
     const data = await search(query);
-    if (!Array.isArray(data?.data) || id(data.page) !== page) throw new Error('Invalid episode search response');
-    const advertised = id(data.total_pages, 0);
-    if (advertised === null || (advertised === 0 && data.data.length) ||
-        (totalPages !== undefined && totalPages !== advertised)) throw new Error('Incomplete episode search response');
+    if (!Array.isArray(data?.data)) throw Object.assign(new Error('Invalid episode search response'), { code: 'invalid_provider_response' });
+    const advertised = id(data.total_pages, 0), received = id(data.page, 0);
+    const count = id(data.total_count, 0);
+    // An explicitly complete empty or single-page response needs no page echo.
+    const completeFirstPage = page === 1 && (data.page == null || received === 0) && count === data.data.length &&
+      ((advertised === 0 && count === 0) || (advertised === 1 && count > 0));
+    if ((received !== page && !completeFirstPage) || advertised === null ||
+        (advertised === 0 && data.data.length) || (totalPages !== undefined && totalPages !== advertised)) {
+      return { status: 'release_search_incomplete' };
+    }
+    if (data.total_count != null && count === null || (totalCount !== undefined && count !== totalCount)) {
+      return { status: 'release_search_incomplete' };
+    }
+    if (count !== null) totalCount = count;
     totalPages = advertised;
+    rowsRead += data.data.length;
     if (totalPages > 3 || (totalPages > 0 && !data.data.length)) return { status: 'release_search_incomplete' };
     for (const entry of data.data) {
       const file = releaseFileId(entry?.attributes, source);
@@ -110,6 +121,7 @@ async function findEpisodeRelease(source, search) {
       if (ids.size > 1) return { status: 'ambiguous_english_release' };
     }
   } while (++page <= totalPages);
+  if (totalCount !== undefined && rowsRead !== totalCount) return { status: 'release_search_incomplete' };
   return ids.size ? { fileId: ids.values().next().value } : { status: 'no_english_release_match' };
 }
 

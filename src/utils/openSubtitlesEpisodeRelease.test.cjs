@@ -111,3 +111,89 @@ test('a signed season pack can match only the resolved single episode and exact 
   ];
   assert.deepEqual(await findEpisodeRelease(fromPack, async () => page(1, 1, options)), { fileId: 23 });
 });
+
+test('an explicitly complete first page may omit the page echo, but incomplete results never select a match', async () => {
+  assert.deepEqual(await findEpisodeRelease(source, async () =>
+    ({ total_pages: 0, total_count: 0, data: [] })), { status: 'no_english_release_match' });
+  assert.deepEqual(await findEpisodeRelease(source, async () =>
+    ({ total_pages: 1, total_count: 1, data: [row(12)] })), { fileId: 12 });
+  for (const value of [
+    { total_pages: 1, total_count: 2, data: [row(12)] },
+    { total_pages: 2, total_count: 1, data: [row(12)] },
+    { page: 2, total_pages: 1, total_count: 1, data: [row(12)] },
+  ]) {
+    assert.deepEqual(await findEpisodeRelease(source, async () => value), { status: 'release_search_incomplete' });
+  }
+});
+
+test('follows a same-endpoint provider redirect without losing the key or allowing a changed search', async () => {
+  const { readFileSync } = require('node:fs');
+  const { EventEmitter } = require('node:events');
+  const { Readable } = require('node:stream');
+  const { runInNewContext } = require('node:vm');
+  const file = require.resolve('./automaticMovieSubtitles.cjs');
+  for (const target of ['same', 'external', 'changed-query']) {
+    const observed = [];
+    const module = { exports: {} };
+    const stubHttps = { request(dest, options, deliver) {
+      const req = new EventEmitter();
+      req.end = () => queueMicrotask(() => {
+        observed.push({ host: dest.host, path: dest.pathname, key: options.headers['Api-Key'] });
+        let status = 200, headers = {}, content;
+        if (options.headers.Range) {
+          status = 206;
+          headers = { 'content-range': options.headers.Range.replace('=', ' ') + '/131072' };
+          content = Buffer.alloc(65536);
+        } else if (dest.searchParams.has('moviehash')) content = Buffer.from('{"data":[]}');
+        else if (!dest.pathname.endsWith('/')) {
+          const next = new URL(dest.href);
+          next.pathname += '/';
+          if (target === 'external') next.hostname = 'other.example';
+          if (target === 'changed-query') next.searchParams.set('query', 'other release');
+          status = 302;
+          headers = { location: next.href };
+          content = Buffer.alloc(0);
+        } else content = Buffer.from('{"total_count":0,"total_pages":0,"page":1,"data":[]}');
+        deliver(Object.assign(Readable.from([content]), { statusCode: status, headers }));
+      });
+      return req;
+    } };
+    runInNewContext(readFileSync(file, 'utf8'), {
+      module, URL, URLSearchParams, Buffer, AbortSignal, setTimeout, clearTimeout,
+      require(name) {
+        if (name === 'node:https') return stubHttps;
+        if (name === 'node:dns/promises') return { lookup: async () => [{ address: '8.8.8.8', family: 4 }] };
+        return require(name);
+      },
+    });
+    const result = await module.exports.createAutomaticSubtitles({apiKey:'test-key'}).find(url, {episodeRelease:source});
+    assert.equal(result.releaseStatus, target === 'same' ? 'no_english_release_match' : 'provider_unavailable');
+    if (target === 'same') assert.ok(observed.some(r => r.path.endsWith('/subtitles/') && r.key === 'test-key'));
+    else {
+      assert.equal(result.releaseFailure.reason, 'provider_redirect_rejected');
+      assert.equal(result.releaseFailure.httpStatus, 302);
+      assert.equal(observed.some(r => r.path.endsWith('/subtitles/')), false);
+    }
+    assert.ok(observed.every(r => r.host !== 'other.example'));
+  }
+});
+
+test('release errors identify the failed step without leaking the provider response', async () => {
+  for (const scenario of ['invalid_json', 'download_http']) {
+    const svc = createAutomaticSubtitles({
+      apiKey: 'test',
+      async read(value, opts) {
+        if (opts.range) throw Object.assign(new Error('timed out'), { code: 'ETIMEDOUT' });
+        const path = new URL(value).pathname;
+        if (path.endsWith('/download')) throw Object.assign(new Error('credential and signed link not for clients'), { httpStatus: 503 });
+        return { buffer: Buffer.from(scenario === 'invalid_json' ? '<html>bad gateway</html>' :
+          JSON.stringify(page(1, 1, [row(12)]))) };
+      },
+    });
+    const result = await svc.find(url, { episodeRelease: source });
+    assert.equal(result.releaseStatus, 'provider_unavailable');
+    assert.deepEqual(result.releaseFailure, scenario === 'invalid_json'
+      ? { stage: 'search', reason: 'invalid_provider_json' }
+      : { stage: 'download_link', reason: 'provider_http_error', httpStatus: 503 });
+  }
+});

@@ -73,6 +73,7 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
       ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
       ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),
+      ...(lookup.releaseFailure ? { subtitleReleaseFailure: lookup.releaseFailure } : {}),
       ...(lookup.fingerprintRange ? { subtitleFingerprintRange: lookup.fingerprintRange } : {}) });
   } catch (error) {
     return res.status(error.status || 502).json({ error: 'Subtitle lookup unavailable' });
