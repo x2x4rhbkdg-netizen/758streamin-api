@@ -8,6 +8,7 @@ const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
 const { readMovieSubtitles } = require('../utils/movieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
 const { createEmbeddedExtractor } = require('../utils/embeddedMovieSubtitles.cjs');
+const { episodeReleaseFromSource } = require('../utils/openSubtitlesEpisodeRelease.cjs');
 const embeddedMiB = Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024);
 const automaticSubtitles = createAutomaticSubtitles({
   extractEmbedded: process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? createEmbeddedExtractor({
@@ -18,6 +19,7 @@ const automaticSubtitles = createAutomaticSubtitles({
   apiKey: process.env.OPENSUBTITLES_API_KEY,
   agent: process.env.OPENSUBTITLES_USER_AGENT,
 });
+const isEnglish = ({ language }) => /^(en|eng)(?:-|$)/i.test(language);
 const router = Router();
 const active = new Set();
 router.post('/movies/resolve', authJwt, async (req, res) => {
@@ -34,8 +36,11 @@ router.post('/movies/resolve', authJwt, async (req, res) => {
     const mediaUrl = result.protectedPlaybackUrl || result.playbackUrl;
     const tracks = await readMovieSubtitles(process.env.MOVIE_WEBVTT_DIR, input, mediaUrl);
     const captions = tracks.length ? { subtitleTracks: tracks } : {};
-    if (!tracks.some(({ language }) => /^(en|eng)(?:-|$)/i.test(language))) {
-      const ticket = automaticSubtitles.issue(mediaUrl, device, input.section);
+    if (!tracks.some(isEnglish)) {
+      const sidecarSource = process.env.MOVIE_WEBVTT_DIR ? {
+        hash: input.hash, type: input.type, season_int: input.season_int, episode_int: input.episode_int,
+      } : undefined;
+      const ticket = automaticSubtitles.issue(mediaUrl, device, input.section, sidecarSource, episodeReleaseFromSource(input, mediaUrl));
       if (ticket) captions.subtitleLookupTicket = ticket;
     }
     if (result.protectedPlaybackUrl) {
@@ -56,9 +61,18 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
   try {
     const settings = await readMovieSettings(req.device.device_id);
     requireCatalogAccess(settings, record.section);
-    const lookup = await automaticSubtitles.find(record.url, { pollEmbedded: req.body?.pollEmbedded === true });
+    if (record.sidecarSource) {
+      const tracks = await readMovieSubtitles(process.env.MOVIE_WEBVTT_DIR, record.sidecarSource, record.url);
+      const english = tracks.filter(isEnglish);
+      if (english.length) return res.json({ subtitleTracks: english, subtitleLookupStatus: 'sidecar_matched' });
+    }
+    const lookup = await automaticSubtitles.find(record.url, {
+      pollEmbedded: req.body?.pollEmbedded === true, episodeRelease: record.episodeRelease,
+    });
     return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
+      ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
+      ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),
       ...(lookup.fingerprintRange ? { subtitleFingerprintRange: lookup.fingerprintRange } : {}) });
   } catch (error) {
     return res.status(error.status || 502).json({ error: 'Subtitle lookup unavailable' });

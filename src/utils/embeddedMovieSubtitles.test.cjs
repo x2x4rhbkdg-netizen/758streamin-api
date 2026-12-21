@@ -44,7 +44,7 @@ test('an extraction failure still runs the existing exact-match fallback', async
   const size = 131072;
   const extractor = createAutomaticSubtitles({
     apiKey: 'test',
-    async extractEmbedded() { throw Object.assign(new Error('media unavailable'), { code: 'embedded_upstream_timeout' }); },
+    async extractEmbedded() { throw Object.assign(new Error('media budget reached'), { code: 'embedded_limit', limit: 'media_bytes' }); },
     async read(url, { range }) {
       if (range) {
         samples++;
@@ -59,7 +59,8 @@ test('an extraction failure still runs the existing exact-match fallback', async
   await tick();
   const fallback = await extractor.find(url, mode);
   assert.equal(fallback.status, 'no_exact_english_match');
-  assert.equal(fallback.embeddedStatus, 'embedded_upstream_timeout');
+  assert.equal(fallback.embeddedStatus, 'embedded_limit');
+  assert.equal(fallback.embeddedLimit, 'media_bytes');
   assert.equal(samples, 2);
   assert.ok(searched);
 });
@@ -103,6 +104,6 @@ test('extracts real Matroska captions through the range relay and enforces its b
     return Object.assign(Readable.from([]), { statusCode: 504, headers: {} });
   } })(url), { code: 'embedded_upstream_timeout' });
   assert.equal(retries, 2);
-  await assert.rejects(createEmbeddedExtractor({ open, maxBytes: 32 })(url), { code: 'embedded_limit' });
+  await assert.rejects(createEmbeddedExtractor({ open, maxBytes: 32 })(url), { code: 'embedded_limit', limit: 'media_bytes' });
   assert.equal(await createEmbeddedExtractor({ open })('https://example.com/feed.m3u8'), null);
 });

@@ -7,6 +7,10 @@ const { issueSource } = require('../utils/movieSourceSessions.cjs');
 const { tmdb } = require('../utils/tmdbCatalog.cjs');
 const { requireCatalogAccess, requireAnime } = require('../utils/animeCatalog.cjs');
 const { canonicalKitsuSearch } = require('../utils/kitsuCatalog.cjs');
+function subtitleReleaseTitle(title) {
+  const first = typeof title === 'string' ? title.split(/\r?\n/, 1)[0].trim() : '';
+  return first.length <= 350 ? first : '';
+}
 
 function createMovieSourcesRouter({ auth = authJwt, readSettings = readMovieSettings, discover = discoverSources,
   lookup = lookupProviders, issue = issueSource, request = tmdb, animeSearch = canonicalKitsuSearch,
@@ -66,6 +70,7 @@ function createMovieSourcesRouter({ auth = authJwt, readSettings = readMovieSett
         return res.json({ ...data, sources: sources.map((source) => ({ ...source, providers: providers.available[source.hash] || [],
           on_demand_providers: providers.on_demand?.[source.hash] || [],
           source_token: issue(req.device.device_id, source.hash, { ...metadata,
+            ...(metadata.type === 'series' ? { subtitle_release: subtitleReleaseTitle(source.title) } : {}),
             ...(metadata.kitsu_id && source.file_name ? { file_name: source.file_name } : {}) }) })),
           provider_status: providers.provider_status });
       }

@@ -44,7 +44,7 @@ in-memory and must be redeemed by the same API process.
 The API reads two validated 64 KiB ranges from a resolved video file to compute
 its OpenSubtitles fingerprint. It does not send the media URL or file bytes to
 OpenSubtitles, use title-only matches, transcode video, or extract embedded
-captions. It accepts confirmed English file matches, excludes forced-only and
+captions. It prefers confirmed English file matches, excludes forced-only and
 multi-part releases, and converts supported SRT to WebVTT. A matching manually
 registered English sidecar takes priority. Missing matches, unavailable ranges,
 provider limits, and timeouts leave playback unchanged. Automatic lookup has
@@ -93,3 +93,28 @@ processing phases. `embedded_range_rejected` identifies an invalid or
 inconsistent media range; `embedded_upstream_timeout` means the media origin
 timed out, separately from the overall extraction deadline. Transient media
 request failures are retried once before falling back.
+
+When extraction returns `embedded_limit`, `subtitleEmbeddedLimit` names the
+specific cap: `media_bytes`, `media_requests`, `probe_output`, or
+`webvtt_output`. We do not publish incomplete WebVTT on a limit. For a large
+interleaved file that exceeds the media budget, use a trusted local copy to
+extract and register a complete sidecar instead of increasing production
+request budgets. A still-valid, device-bound subtitle lookup ticket can pick up
+a newly registered English sidecar for the exact signed source and episode.
+That lookup does not re-resolve playback or return a replacement video URL.
+
+## Episode release fallback
+
+After a file fingerprint fails or OpenSubtitles returns no exact file match,
+the API can search by parent TMDB/IMDb ID, season, and episode. It accepts only
+one distinct non-forced English file for the same episode and identifiable
+release. The release is derived from the resolved filename, or from the signed
+discovery release when the provider filename explicitly identifies only the
+requested episode. Season packs require exact release and single-episode
+evidence. Title-only results, conflicting release names, ambiguous results and
+incomplete searches are not downloaded. This does not change the video source.
+
+A successful response has `subtitleLookupStatus: "release_matched"`. When
+fallback is attempted, `subtitleReleaseStatus` reports its outcome independently
+of the exact-file result. Existing source capabilities created before this
+change may need a fresh source search to carry the discovery release.

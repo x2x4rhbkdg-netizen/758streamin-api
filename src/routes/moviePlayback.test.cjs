@@ -5,10 +5,10 @@ const vm = require('node:vm');
 const { createSourceCapabilities } = require('../utils/movieSourceSessions.cjs');
 const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 
-function fixture(settings, automatic) {
+function fixture(settings, automatic, readSidecars) {
   let handler, subtitles, resolutions = 0;
   const capabilities = createSourceCapabilities('test-secret');
-  const context = { module: { exports: {} }, URL, process: { env: { JWT_SECRET: 'test-secret' } }, require(name) {
+  const context = { module: { exports: {} }, URL, process: { env: { JWT_SECRET: 'test-secret', MOVIE_WEBVTT_DIR: readSidecars ? '/fixtures' : undefined } }, require(name) {
     if (name === 'express') return { Router: () => ({ post(path, _auth, callback) { if (path === "/movies/resolve") handler = callback; else subtitles = callback; } }) };
     if (name.includes('authJwt')) return { authJwt() {} };
     if (name.includes('movieSettings')) return { readMovieSettings: async () => settings };
@@ -16,6 +16,7 @@ function fixture(settings, automatic) {
       resolutions++; return { provider: 'Premiumize', protectedPlaybackUrl: 'https://cdn.example/anime.mp4' };
     } };
     if (name.includes('movieSourceSessions')) return capabilities;
+    if (readSidecars && name.includes('movieSubtitles')) return { readMovieSubtitles: readSidecars };
     if (name.includes('moviePlaybackTickets')) return { createPlaybackTickets };
     if (automatic && name.includes('automaticMovieSubtitles')) return { createAutomaticSubtitles: () => automatic };
     return require(name);
@@ -70,4 +71,31 @@ test('subtitle lookup is separate from opening the protected video and rechecks 
   assert.equal(result.body.subtitleTracks[0].language, "en");
   assert.equal(result.body.subtitleLookupStatus, 'matched');
   assert.equal(calls, 1);
+});
+
+test('a newly registered English sidecar is delivered using the existing exact-source ticket', async () => {
+  const hash = 'a'.repeat(40);
+  let ready = false;
+  const url = 'https://cdn.example/anime.mp4';
+  const api = fixture({ enabled: true, anime_enabled: true }, undefined, async (_root, input, playbackUrl) => {
+    assert.equal(input.hash, hash);
+    assert.equal(input.type, 'series');
+    assert.equal(input.episode_int, 2);
+    assert.equal(input.season_int, 1);
+    assert.equal(playbackUrl, url);
+    return ready ? [
+      { language: 'en', vtt: 'WEBVTT\n' }, { language: 'fr', vtt: 'WEBVTT\n' },
+    ] : [];
+  });
+  const source_token = api.capabilities.issueSource(1, hash, { type: 'series', section: 'anime', season_int: 1, episode_int: 2 });
+  const { body } = await api.run({ type: 'series', hash, source_token, season_int: 1, episode_int: 2 });
+  assert.ok(body.subtitleLookupTicket);
+  const req = { ticket: body.subtitleLookupTicket, hash: 'b'.repeat(40), episode_int: 1 };
+  ready = true;
+  assert.equal((await api.getSubtitle(req, 2)).code, 404);
+  const res = await api.getSubtitle(req, 1);
+  assert.equal(res.code, 200);
+  assert.equal(res.resolutions, 1);
+  assert.equal(res.body.subtitleLookupStatus, 'sidecar_matched');
+  assert.deepEqual(res.body.subtitleTracks.map(t => t.language), ['en']);
 });

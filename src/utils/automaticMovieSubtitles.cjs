@@ -3,6 +3,7 @@ const dns = require('node:dns/promises');
 const https = require('node:https');
 const { publicAddress } = require('./scraperHttp.cjs');
 const { createPinnedLookup } = require('./pinnedLookup.cjs');
+const { englishSingleFile, findEpisodeRelease } = require('./openSubtitlesEpisodeRelease.cjs');
 
 const SAMPLE = 64 * 1024;
 const MAX_TEXT = 256 * 1024;
@@ -120,7 +121,7 @@ function toWebVtt(value) {
 const openSubtitlesHost = host => host === 'opensubtitles.com' || host.endsWith('.opensubtitles.com');
 
 function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS, extractEmbedded } = {}) {
-  const tickets = new Map(), cached = new Map(), byFileHash = new Map(), inFlight = new Map(), hashJobs = new Map();
+  const tickets = new Map(), cached = new Map(), providerCache = new Map(), inFlight = new Map(), providerJobs = new Map();
   const embeddedCache = new Map(), embeddedJobs = new Map();
   let providerCooldown = 0;
   const prune = (map, max) => {
@@ -151,43 +152,43 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         'embedded_upstream_timeout', 'embedded_upstream_unavailable', 'embedded_upstream_denied',
         'embedded_upstream_interrupted'].includes(error?.code)
         ? error.code : 'embedded_unavailable';
-      remember(embeddedCache, key, result(status), 5 * 60_000);
+      const embeddedLimit = status === 'embedded_limit' &&
+        ['media_bytes', 'media_requests', 'probe_output', 'webvtt_output'].includes(error?.limit) ? error.limit : undefined;
+      remember(embeddedCache, key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000);
     })
       .finally(() => embeddedJobs.delete(key));
     embeddedJobs.set(key, job);
     return result('embedded_pending');
   }
-  async function lookup(hash, signal) {
-    const hit = cacheHit(byFileHash, hash);
+  async function providerLookup(key, signal, choose, matchStatus) {
+    const hit = cacheHit(providerCache, key);
     if (hit) return hit;
-    if (hashJobs.has(hash)) return hashJobs.get(hash);
+    if (providerJobs.has(key)) return providerJobs.get(key);
     if (providerCooldown > now()) return result('provider_limited');
     const job = (async () => {
       const headers = { 'Api-Key': apiKey, 'User-Agent': agent, Accept: 'application/json' };
-      const query = new URLSearchParams({ foreign_parts_only: 'exclude', languages: 'en', moviehash: hash, moviehash_match: 'only' });
-      const search = await read(`${API}/subtitles?${query}`, { signal, max: 512 * 1024, headers });
-      const entries = JSON.parse(search.buffer.toString('utf8')).data;
-      if (!Array.isArray(entries)) throw new Error('Invalid subtitle search response');
-      const match = entries.find(({ attributes: a }) =>
-        a?.moviehash_match === true && /^en(?:[-_]|$)/i.test(a.language || '') &&
-        a.foreign_parts_only !== true && a.files?.length === 1 &&
-        Number.isSafeInteger(a.files[0].file_id) && a.files[0].file_id > 0);
-      if (!match) {
-        const miss = result('no_exact_english_match');
-        remember(byFileHash, hash, miss, 10 * 60_000);
+      const search = async query => {
+        const reply = await read(`${API}/subtitles?${query}`, { signal, max: 512 * 1024, headers });
+        return JSON.parse(reply.buffer.toString('utf8'));
+      };
+      const { fileId, status } = await choose(search);
+      if (!fileId) {
+        const miss = result(status);
+        remember(providerCache, key, miss, 10 * 60_000);
         return miss;
       }
       const download = await read(`${API}/download`, {
         signal, max: 16 * 1024, method: 'POST', headers: { ...headers, 'Content-Type': 'application/json' },
-        body: JSON.stringify({ file_id: match.attributes.files[0].file_id }),
+        body: JSON.stringify({ file_id: fileId }),
       });
       const info = JSON.parse(download.buffer.toString('utf8'));
       if (info.remaining === 0) providerCooldown = now() + 60 * 60_000;
       const file = await read(info.link, { signal, max: MAX_TEXT, allowHost: openSubtitlesHost, redirects: 2 });
       const vtt = toWebVtt(file.buffer.toString('utf8'));
-      const tracks = vtt && Buffer.byteLength(vtt) <= MAX_TEXT ? [{ language: 'en', label: 'English (OpenSubtitles)', vtt }] : [];
-      const outcome = result(tracks.length ? 'matched' : 'unsupported_subtitle_format', tracks);
-      remember(byFileHash, hash, outcome, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
+      const label = matchStatus === 'release_matched' ? 'English (OpenSubtitles release match)' : 'English (OpenSubtitles)';
+      const tracks = vtt && Buffer.byteLength(vtt) <= MAX_TEXT ? [{ language: 'en', label, vtt }] : [];
+      const outcome = result(tracks.length ? matchStatus : 'unsupported_subtitle_format', tracks);
+      remember(providerCache, key, outcome, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
       return outcome;
     })().catch((error) => {
       if (error.httpStatus === 429) {
@@ -196,31 +197,46 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       }
       if ([401, 403].includes(error.httpStatus)) return result('provider_access_denied');
       return result(signal.aborted ? 'provider_timeout' : 'provider_unavailable');
-    }).finally(() => hashJobs.delete(hash));
-    hashJobs.set(hash, job);
+    }).finally(() => providerJobs.delete(key));
+    providerJobs.set(key, job);
     return job;
   }
+  function lookup(hash, signal) {
+    return providerLookup(`hash:${hash}`, signal, async search => {
+      const query = new URLSearchParams({ foreign_parts_only: 'exclude', languages: 'en', moviehash: hash, moviehash_match: 'only' });
+      const { data } = await search(query);
+      if (!Array.isArray(data)) throw new Error('Invalid subtitle search response');
+      for (const entry of data) {
+        const file = entry?.attributes?.moviehash_match === true && englishSingleFile(entry.attributes);
+        if (file) return { fileId: file.file_id };
+      }
+      return { status: 'no_exact_english_match' };
+    }, 'matched');
+  }
   return {
-    issue(url, device, section) {
-      if ((!apiKey && !extractEmbedded) || !url || section === 'adult') return null;
+    issue(url, device, section, sidecarSource, episodeRelease) {
+      if ((!apiKey && !extractEmbedded && !sidecarSource) || !url || section === 'adult') return null;
       prune(tickets, 512);
       const id = randomBytes(18).toString('base64url');
-      tickets.set(id, { url, device: String(device), section, expires: now() + (extractEmbedded ? 240_000 : 120_000) });
+      tickets.set(id, { url, device: String(device), section, sidecarSource, episodeRelease, expires: now() + (extractEmbedded ? 240_000 : 120_000) });
       return id;
     },
     readTicket(id, device) {
       const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
       return record && record.expires > now() && record.device === String(device) ? record : null;
     },
-    async find(url, { pollEmbedded = false } = {}) {
-      const key = createHash('sha256').update(url).digest('hex');
-      let embeddedStatus;
+    async find(url, { pollEmbedded = false, episodeRelease } = {}) {
+      const sourceKey = createHash('sha256').update(url).digest('hex');
+      const releaseKey = episodeRelease ? JSON.stringify(episodeRelease) : '';
+      const key = releaseKey ? `${sourceKey}:${releaseKey}` : sourceKey;
+      let embeddedStatus, embeddedLimit;
       if (extractEmbedded) {
-        const embedded = embeddedResult(key, url);
+        const embedded = embeddedResult(sourceKey, url);
         if (embedded.status === 'embedded_matched' || (pollEmbedded && embedded.status === 'embedded_pending')) return embedded;
         embeddedStatus = embedded.status;
+        embeddedLimit = embedded.embeddedLimit;
       }
-      const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus } : outcome;
+      const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus, ...(embeddedLimit ? { embeddedLimit } : {}) } : outcome;
       if (!apiKey) return annotate(result('embedded_unavailable'));
       const hit = cacheHit(cached, key);
       if (hit) return annotate(hit);
@@ -232,12 +248,21 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         let hash, timedOut = false;
         try { hash = await fingerprint(url, fingerprintSignal, read, sampleAttemptMs, (range) => { fingerprintRange = range; }); }
         catch (error) { timedOut = ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'ETIMEDOUT' || error.httpStatus === 408; }
-        if (hash) fingerprintRange = undefined;
-        const outcome = hash ? await lookup(hash, AbortSignal.timeout(PROVIDER_MS)) : {
+        const providerSignal = AbortSignal.timeout(PROVIDER_MS);
+        const failedRange = fingerprintRange;
+        fingerprintRange = undefined;
+        const exact = hash ? await lookup(hash, providerSignal) : {
           ...result(timedOut || fingerprintSignal.aborted ? 'fingerprint_timeout' : 'fingerprint_unavailable'),
-          ...(fingerprintRange ? { fingerprintRange } : {}),
+          ...(failedRange ? { fingerprintRange: failedRange } : {}),
         };
-        const ttl = outcome.status === 'matched' ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' ? 10 * 60_000 : 30_000;
+        let outcome = exact;
+        if (episodeRelease && !providerSignal.aborted &&
+            ['no_exact_english_match', 'fingerprint_timeout', 'fingerprint_unavailable'].includes(exact.status)) {
+          const fallback = await providerLookup(`release:${releaseKey}`, providerSignal,
+            search => findEpisodeRelease(episodeRelease, search), 'release_matched');
+          outcome = { ...(fallback.subtitleTracks.length ? fallback : exact), releaseStatus: fallback.status };
+        }
+        const ttl = outcome.subtitleTracks.length ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' ? 10 * 60_000 : 30_000;
         remember(cached, key, outcome, ttl);
         return outcome;
       })();

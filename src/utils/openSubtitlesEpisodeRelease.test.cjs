@@ -1,0 +1,113 @@
+const assert = require('node:assert/strict');
+const test = require('node:test');
+const { createAutomaticSubtitles } = require('./automaticMovieSubtitles.cjs');
+const { episodeReleaseFromSource, findEpisodeRelease } = require('./openSubtitlesEpisodeRelease.cjs');
+
+const series = { type: 'series', tmdb_id: 123, imdb_id: 'tt456', season_int: 2, episode_int: 5 };
+const releaseName = 'Example.Show.S02E05.Halls.of.Stone.2160p.AMZN.WEB-DL.DDP5.1.H.265-SceneGrp';
+const url = 'https://cdn.example/opaque/' + releaseName + '.mkv?private=not-sent';
+const source = episodeReleaseFromSource(series, url);
+const detail = { feature_type: 'Episode', parent_tmdb_id: 123, parent_imdb_id: 456, season_number: 2, episode_number: 5 };
+function row(file_id, overrides = {}) {
+  return { attributes: { language: 'en', release: releaseName, feature_details: detail,
+    files: [{ file_id, file_name: releaseName + '.eng.srt', cd_number: 1 }], ...overrides } };
+}
+const page = (n, total_pages, data) => ({ page: n, total_pages, data });
+
+test('only an identifiable release from an authorized episode can drive fallback', () => {
+  assert.ok(source);
+  assert.deepEqual(source, { tmdb: 123, imdb: 456, season: 2, episode: 5,
+    release: 'example show s2e5 halls of stone 2160p amzn web dl ddp5 1 h 265 scenegrp' });
+  for (const name of ['Halls.of.Stone', releaseName.replace('-SceneGrp', ''), releaseName.replace('E05', 'E05E06'),
+    releaseName.replace('E05', 'E05-E06'), releaseName.replace('E05', 'E06')]) {
+    assert.equal(episodeReleaseFromSource(series, 'https://cdn.example/' + name + '.mkv'), null);
+  }
+  assert.equal(episodeReleaseFromSource({ ...series, type: 'movie' }, url), null);
+  assert.equal(episodeReleaseFromSource(series, 'https://cdn.example/path%2F' + releaseName + '.mkv'), null);
+});
+
+test('wrong episode, conflicting series identity, wrong release, forced and multi-file tracks are rejected', async () => {
+  const rows = [
+    row(1, { feature_details: { ...detail, episode_number: 4 } }),
+    row(2, { feature_details: { ...detail, parent_imdb_id: 999 } }),
+    row(3, { release: releaseName.replace('SceneGrp', 'WrongGrp') }),
+    row(4, { foreign_parts_only: true }),
+    row(5, { nb_cd: 2 }), row(6, { language: 'es' }),
+    row(7, { files: [{ file_id: 7, cd_number: 2 }] }),
+    row(8, { files: [{ file_id: 8 }, { file_id: 9 }] }),
+    row(10, { feature_details: { ...detail, feature_type: 'Movie' } }),
+  ];
+  assert.deepEqual(await findEpisodeRelease(source, async () => page(1, 1, rows)), { status: 'no_english_release_match' });
+});
+
+test('a duplicate ID is safe, distinct matches on later pages are ambiguous, and truncated listings are skipped', async () => {
+  const search = async q => {
+    assert.equal(q.get('parent_tmdb_id'), '123');
+    assert.equal(q.get('season_number'), '2');
+    assert.equal(q.get('episode_number'), '5');
+    assert.equal(q.has('query'), false);
+    return page(Number(q.get('page')), 2, [row(10)]);
+  };
+  assert.deepEqual(await findEpisodeRelease(source, search), { fileId: 10 });
+  assert.deepEqual(await findEpisodeRelease(source, async q => page(Number(q.get('page')), 2,
+    [row(10 + Number(q.get('page')))])), { status: 'ambiguous_english_release' });
+  assert.deepEqual(await findEpisodeRelease(source, async () => page(1, 4, [row(10)])), { status: 'release_search_incomplete' });
+});
+
+test('the exact match wins; an exact miss or fingerprint failure tries release without leaking the source URL', async () => {
+  for (const scenario of ['exact', 'no-hash-match', 'sample-timeout', 'ambiguous']) {
+    let releaseSearch = 0, downloads = 0;
+    const read = async (value, options) => {
+      if (options.range) {
+        if (scenario === 'sample-timeout') throw Object.assign(new Error('sample timed out'), { code: 'ETIMEDOUT' });
+        return { headers: { 'content-range': options.range.replace('=', ' ') + '/131072' }, buffer: Buffer.alloc(65536) };
+      }
+      const dest = new URL(value);
+      assert.equal(value.includes('not-sent'), false);
+      assert.equal(value.includes('cdn.example'), false);
+      let response;
+      if (dest.pathname.endsWith('/subtitles')) {
+        if (dest.searchParams.has('moviehash')) {
+          assert.equal(dest.searchParams.get('moviehash_match'), 'only');
+          response = { data: scenario === 'exact' ? [row(10, { moviehash_match: true })] : [] };
+        } else {
+          releaseSearch++;
+          response = page(1, 1, scenario === 'ambiguous' ? [row(12), row(13)] : [row(12)]);
+        }
+      } else if (dest.pathname.endsWith('/download')) {
+        downloads++;
+        assert.equal(JSON.parse(options.body).file_id, scenario === 'exact' ? 10 : 12);
+        response = { link: 'https://opensubtitles.com/download/test' };
+      } else return { buffer: Buffer.from('1\n00:00:01,000 --> 00:00:02,000\nFixture\n') };
+      return { buffer: Buffer.from(JSON.stringify(response)) };
+    };
+    const svc = createAutomaticSubtitles({ apiKey: 'test', read });
+    const out = await svc.find(url, { episodeRelease: source });
+    assert.equal(releaseSearch, scenario === 'exact' ? 0 : 1);
+    assert.equal(downloads, scenario === 'ambiguous' ? 0 : 1);
+    if (scenario === 'exact') assert.equal(out.status, 'matched');
+    else if (scenario === 'ambiguous') {
+      assert.equal(out.status, 'no_exact_english_match');
+      assert.equal(out.releaseStatus, 'ambiguous_english_release');
+    } else {
+      assert.equal(out.status, 'release_matched');
+      assert.match(out.subtitleTracks[0].vtt, /^WEBVTT/);
+    }
+  }
+});
+
+test('a signed season pack can match only the resolved single episode and exact pack', async () => {
+  const pack = 'Example.Show.S02.Hybrid.MULTI.2160p.WEB-DL.DV.HDR.H265-SceneGrp';
+  const generic = 'https://cdn.example/opaque/S02E05.mkv?private=not-sent';
+  const fromPack = episodeReleaseFromSource({ ...series, subtitle_release: pack }, generic);
+  assert.ok(fromPack?.packRelease);
+  assert.equal(episodeReleaseFromSource(series, generic), null);
+  assert.equal(episodeReleaseFromSource({ ...series, subtitle_release: pack }, generic.replace('E05', 'E06')), null);
+  assert.equal(episodeReleaseFromSource({ ...series, subtitle_release: pack.replace('S02', 'S02-S03') }, generic), null);
+  const options = [
+    row(21, { release: pack, files: [{ file_id: 21, file_name: 'S02E06.en.srt' }] }),
+    row(22, { release: pack.replace('SceneGrp', 'WrongGrp'), files: [{ file_id: 22, file_name: 'S02E05.srt' }] }),
+    row(23, { release: pack, files: [{ file_id: 23, file_name: 'S02E05.eng.srt' }] }),
+  ];
+  assert.deepEqual(await findEpisodeRelease(fromPack, async () => page(1, 1, options)), { fileId: 23 });
+});
