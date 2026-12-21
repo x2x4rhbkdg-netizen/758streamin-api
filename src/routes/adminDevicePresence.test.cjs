@@ -3,7 +3,7 @@ const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const vm = require('node:vm');
 
-function fixture({ online = 1 } = {}) {
+function fixture({ online = 1, activity } = {}) {
   const source = fs.readFileSync(require.resolve('./admin.routes.cjs'), 'utf8');
   const start = source.indexOf('router.get("/devices",');
   const end = source.indexOf('\n/**', start);
@@ -15,10 +15,11 @@ function fixture({ online = 1 } = {}) {
     pool: { execute: async (sql, params) => {
       calls.push({ sql, params: Array.from(params) });
       if (sql.includes('FROM devices d')) return [[{ id: 1, device_code: 'ABC123', online }]];
-      return [[{ device_id: 1, content_id: '42', content_type: 'stream', event_type: 'play' }]];
+      return [activity || [{ device_id: 1, content_id: '42', content_type: 'stream', event_type: 'play' }]];
     } },
     resolveAnalyticsContentNames: async () => { nameLookups++; return new Map([['stream:42', 'Fixture channel']]); },
     normalizeAnalyticsLookupType: value => value,
+    ...require('../utils/currentActivity.cjs'),
     getAnalyticsRowContentName: () => null,
     sendInternalError(_req, _res, _label, err) { throw err; },
   });
@@ -64,4 +65,17 @@ test('offline devices do not trigger analytics even when playback is requested',
   const f = fixture({ online: 0 });
   await f.run({ presence: '1', playback: '1' });
   assert.equal(f.calls.length, 1);
+});
+
+test('a latest Adult event or clear marker hides activity without falling back to an older channel', async () => {
+  for (const current of [
+    { content_id: 'adult:secret', content_type: 'vod', event_type: 'play', meta_json: '{"title":"Private title"}' },
+    { content_id: null, content_type: null, event_type: 'activity_clear' },
+  ]) {
+    const f = fixture({ activity: [{ device_id: 1, ...current }, { device_id: 1, content_id: '42', content_type: 'live', event_type: 'play' }] });
+    const result = await f.run({ presence: '1', playback: '1' });
+    assert.equal(result.devices[0].current_content_name, undefined);
+    assert.equal(result.devices[0].current_content_id, undefined);
+    assert.doesNotMatch(JSON.stringify(result), /secret|Private title/);
+  }
 });

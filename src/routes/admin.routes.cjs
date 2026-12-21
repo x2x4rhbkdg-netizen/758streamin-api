@@ -24,6 +24,7 @@ const extractWhmcsPlanName = whmcsReminderRoutes.extractWhmcsPlanName;
 const { syncWhmcsPlanAccess } = require('../utils/whmcsPlanAccess.cjs');
 
 const router = Router();
+const { activitySection, visibleActivity } = require('../utils/currentActivity.cjs');
 router.use(require('./adminThePornDb.routes.cjs').createThePornDbAdminRouter({
   authenticate: adminAuth, authorize: requireSuperAdmin, readSettings: readGlobalMovieSettings,
 }));
@@ -1157,8 +1158,7 @@ router.get("/devices", adminAuth, async (req, res) => {
           ae.event_type
         FROM analytics_events ae
         WHERE ae.device_id IN (${onlineDeviceIds.map(() => "?").join(",")})
-          AND ae.content_id IS NOT NULL
-          AND ae.event_type IN ('play', 'time_watched')
+          AND ae.event_type IN ('play', 'time_watched', 'pause', 'stop', 'ended', 'activity_clear')
           AND ae.created_at >= DATE_SUB(NOW(), INTERVAL ? SECOND)
         ORDER BY ae.device_id ASC, ae.created_at DESC, ae.id DESC
         `,
@@ -1173,15 +1173,17 @@ router.get("/devices", adminAuth, async (req, res) => {
       });
 
       if (latestByDeviceId.size) {
-        const nameMap = await resolveAnalyticsContentNames(req.admin, Array.from(latestByDeviceId.values()));
+        const visibleRows = Array.from(latestByDeviceId.values()).filter(visibleActivity);
+        const nameMap = await resolveAnalyticsContentNames(req.admin, visibleRows);
 
         rows.forEach((row) => {
           const current = latestByDeviceId.get(String(row?.id || "").trim());
-          if (!current) return;
+          if (!visibleActivity(current)) return;
 
           const lookupType = normalizeAnalyticsLookupType(current?.content_type);
           const lookupKey = `${lookupType}:${String(current?.content_id || "")}`;
           row.current_content_type = lookupType;
+          row.current_content_section = activitySection(current);
           row.current_content_id = String(current?.content_id || "");
           row.current_content_name = getAnalyticsRowContentName(current) || nameMap.get(lookupKey) || null;
           row.current_content_at = current?.created_at || null;

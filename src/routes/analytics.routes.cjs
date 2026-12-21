@@ -7,6 +7,7 @@ const { pool } = require("../db/pool.cjs");
 const { sendInternalError } = require("../utils/errorResponse.cjs");
 
 const router = Router();
+const { privateActivity } = require('../utils/currentActivity.cjs');
 
 function normStr(v, max = 64) {
   const s = String(v ?? "").trim();
@@ -25,14 +26,16 @@ function numOrNull(v) {
  *  ========================================= */
 router.post("/analytics/event", authJwt, async (req, res) => {
   try {
-    const eventType = normStr(req.body?.event_type, 32).toLowerCase();
-    const contentId = normStr(req.body?.content_id, 64) || null;
-    const contentType = normStr(req.body?.content_type, 16).toLowerCase() || null;
-    const positionSeconds = numOrNull(req.body?.position_seconds);
-    const durationSeconds = numOrNull(req.body?.duration_seconds);
-    const errorCode = normStr(req.body?.error_code, 64) || null;
+    if (!normStr(req.body?.event_type, 32)) return res.status(400).json({ error: 'event_type required' });
+    const hidden = privateActivity(req.body) || normStr(req.body?.event_type, 32).toLowerCase() === 'activity_clear';
+    const eventType = hidden ? 'activity_clear' : normStr(req.body?.event_type, 32).toLowerCase();
+    const contentId = hidden ? null : normStr(req.body?.content_id, 64) || null;
+    const contentType = hidden ? null : normStr(req.body?.content_type, 16).toLowerCase() || null;
+    const positionSeconds = hidden ? null : numOrNull(req.body?.position_seconds);
+    const durationSeconds = hidden ? null : numOrNull(req.body?.duration_seconds);
+    const errorCode = hidden ? null : normStr(req.body?.error_code, 64) || null;
 
-    const meta = req.body?.meta ?? null;
+    const meta = hidden ? null : req.body?.meta ?? null;
     const metaJson = meta ? JSON.stringify(meta).slice(0, 8000) : null;
 
     if (!eventType) return res.status(400).json({ error: "event_type required" });
