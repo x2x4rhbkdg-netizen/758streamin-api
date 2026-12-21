@@ -34,13 +34,15 @@ test('Music is opt-in, reuses global settings, and only exposes the catalog to c
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_enabled, false);
   assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'starter');
   await api.saveGlobalMovieSettings({ music_enabled: true });
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_enabled, false);
+  await api.saveMovieSettings(1, { music_access_enabled: true });
   const starter = api.publicSettings(await api.readMovieSettings(1));
   assert.equal(starter.music_enabled, true);
   assert.equal(starter.music_catalog_url, require('./starterMusicCatalog.cjs').starterMusicCatalogUrl());
   assert.equal((await api.readGlobalMovieSettings()).music_catalog_url, '');
-  await api.saveMovieSettings(1, { music_excluded: true });
+  await api.saveMovieSettings(1, { music_access_enabled: false });
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, undefined);
-  await api.saveMovieSettings(1, { music_excluded: false });
+  await api.saveMovieSettings(1, { music_access_enabled: true });
   for (const bad of ['http://music.example/catalog.json', 'https://user:secret@music.example/catalog.json', 'https:/bad.example']) {
     await assert.rejects(api.saveGlobalMovieSettings({ music_catalog_url: bad }), { status: 400 });
   }
@@ -66,7 +68,9 @@ test('Music provider preferences persist for admins only without changing the cu
   await api.saveGlobalMovieSettings({ anime_primary_catalog: 'kitsu' });
   assert.equal(JSON.stringify((await admin()).music_provider_preferences), '["youtube_music","deezer","soundcloud"]');
   const client = api.publicSettings(await api.readMovieSettings(1));
-  assert.equal(client.music_catalog_url, url);
+  await api.saveMovieSettings(1, { music_access_enabled: true });
+  assert.equal(client.music_catalog_url, undefined);
+  assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, url);
   assert.equal(Object.hasOwn(client, 'music_provider_preferences'), false);
   for (const preferences of ['deezer', [true], ['https://music.example']]) {
     await assert.rejects(api.saveGlobalMovieSettings({ music_provider_preferences: preferences }), { status: 400 });
@@ -81,31 +85,33 @@ test('An enabled Music service returns to the starter catalog when its custom ca
   const { api } = fixture();
   await api.saveGlobalMovieSettings({ music_enabled: true, music_catalog_url: 'https://music.example/catalog.json' });
   const cleared = await api.saveGlobalMovieSettings({ music_catalog_url: '' });
+  await api.saveMovieSettings(1, { music_access_enabled: true });
   assert.equal(cleared.music_enabled, true);
   assert.equal(api.adminGlobalSettings(cleared).music_catalog_url, '');
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url,
     require('./starterMusicCatalog.cjs').starterMusicCatalogUrl());
 });
 
-test('Music exclusion is independent per device, persists and cannot enable globally disabled Music', async () => {
+test('Music opt-in defaults off, persists independently and requires global enablement', async () => {
   const { api } = fixture();
   const url = 'https://music.example/catalog.json';
-  assert.equal((await api.readDeviceMovieAccess(1)).music_excluded, false);
+  assert.equal((await api.readDeviceMovieAccess(1)).music_access_enabled, false);
   await api.saveGlobalMovieSettings({ music_enabled: true, music_catalog_url: url });
-  await api.saveMovieSettings(1, { music_excluded: true });
+  await api.saveMovieSettings(1, { music_access_enabled: false });
   await api.saveMovieSettings(1, { radio_enabled: false });
   const excluded = api.publicSettings(await api.readMovieSettings(1));
   assert.equal(excluded.music_enabled, false);
   assert.equal(excluded.music_catalog_url, undefined);
-  assert.equal((await api.readDeviceMovieAccess(1)).music_excluded, true);
-  assert.equal((await api.readMovieSettings(2)).music_enabled, true);
+  assert.equal((await api.readDeviceMovieAccess(1)).music_access_enabled, false);
+  assert.equal((await api.readMovieSettings(2)).music_enabled, false);
   assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_enabled, true);
-  await api.saveMovieSettings(1, { music_excluded: false });
+  await api.saveMovieSettings(1, { music_access_enabled: true });
   assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, url);
   await api.saveGlobalMovieSettings({ music_enabled: false });
   assert.equal((await api.readMovieSettings(1)).music_enabled, false);
-  await assert.rejects(api.saveMovieSettings(1, { music_excluded: 'true' }), { status: 400 });
-  await assert.rejects(api.saveGlobalMovieSettings({ music_excluded: true }), { status: 400 });
+  assert.equal((await api.readDeviceMovieAccess(1)).music_access_enabled, true);
+  await assert.rejects(api.saveMovieSettings(1, { music_access_enabled: 'true' }), { status: 400 });
+  await assert.rejects(api.saveGlobalMovieSettings({ music_access_enabled: true }), { status: 400 });
 });
 
 test('Jamendo is the opt-in default source without replacing custom feeds or changing device access', async () => {
@@ -114,13 +120,31 @@ test('Jamendo is the opt-in default source without replacing custom feeds or cha
   const read = async (id) => api.publicSettings(await api.readMovieSettings(id));
   assert.equal((await read(1)).music_catalog_url, undefined);
   await api.saveGlobalMovieSettings({ music_enabled: true });
+  await api.saveMovieSettings(1, { music_access_enabled: true });
   assert.equal((await read(1)).music_catalog_url, require('./jamendoMusicCatalog.cjs').jamendoMusicCatalogUrl());
   assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'jamendo');
-  await api.saveMovieSettings(1, { music_excluded: true });
+  await api.saveMovieSettings(1, { music_access_enabled: false });
   assert.equal((await read(1)).music_catalog_url, undefined);
   await api.saveGlobalMovieSettings({ music_catalog_url: url });
+  await api.saveMovieSettings(2, { music_access_enabled: true });
   assert.equal((await read(2)).music_catalog_url, url);
   assert.equal(api.adminGlobalSettings(await api.readGlobalMovieSettings()).music_catalog_source, 'custom');
+});
+
+test('legacy exclusion settings never opt devices into Music; explicit opt-in overrides the retired flag', async () => {
+  const { api, devices, vault } = fixture();
+  await api.saveGlobalMovieSettings({ music_enabled: true });
+  for (const music_excluded of [true, false]) {
+    devices.set(1, vault.encryptString(JSON.stringify({ music_excluded, music_enabled: true })));
+    assert.equal((await api.readDeviceMovieAccess(1)).music_access_enabled, false);
+    assert.equal(api.publicSettings(await api.readMovieSettings(1)).music_catalog_url, undefined);
+    await api.saveMovieSettings(1, { music_access_enabled: true });
+    assert.equal((await api.readMovieSettings(1)).music_enabled, true);
+    await api.saveMovieSettings(1, { radio_enabled: false });
+    assert.equal((await api.readMovieSettings(1)).music_enabled, true);
+    await api.saveMovieSettings(1, { music_access_enabled: false });
+    assert.equal((await api.readMovieSettings(1)).music_enabled, false);
+  }
 });
 
 function fixture({ jamendo = false } = {}) {
@@ -313,7 +337,7 @@ test('legacy per-device configuration is ignored without deleting existing recor
   devices.set(1, vault.encryptString(JSON.stringify({ enabled: true, provider: 'Real-Debrid', debrid_token: 'legacy' })));
   await api.saveGlobalMovieSettings({ provider: 'Torbox', debrid_token: 'shared' });
   assert.equal((await api.readMovieSettings(1)).debrid_token, 'shared');
-  assert.deepEqual(Object.keys(await api.readDeviceMovieAccess(1)), ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled', 'music_excluded']);
+  assert.deepEqual(Object.keys(await api.readDeviceMovieAccess(1)), ['enabled', 'anime_enabled', 'adult_enabled', 'live_tv_enabled', 'radio_enabled', 'sports_enabled', 'music_access_enabled']);
   await api.saveMovieSettings(1, { enabled: false });
   assert.equal(JSON.parse(vault.decryptString(devices.get(1))).debrid_token, 'legacy');
 });
