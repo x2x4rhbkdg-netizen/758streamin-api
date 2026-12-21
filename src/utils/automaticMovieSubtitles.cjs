@@ -82,8 +82,9 @@ async function readSample(url, range, signal, read, attemptMs) {
   }
 }
 
-async function fingerprint(url, signal, read, attemptMs) {
+async function fingerprint(url, signal, read, attemptMs, onRange) {
   if (/\.m3u8$/i.test(new URL(url).pathname)) return null;
+  onRange('first_64k');
   const first = await readSample(url, `bytes=0-${SAMPLE - 1}`, signal, read, attemptMs);
   const initial = /^bytes 0-65535\/(\d+)$/.exec(first.headers['content-range']);
   const size = Number(initial?.[1]);
@@ -91,6 +92,7 @@ async function fingerprint(url, signal, read, attemptMs) {
   // Some origins accept explicit offsets even when suffix ranges stall or are unsupported.
   const tailStart = size - SAMPLE;
   const tailEnd = size - 1;
+  onRange('last_64k');
   const last = await readSample(url, `bytes=${tailStart}-${tailEnd}`, signal, read, attemptMs);
   if (last.headers['content-range'] !== `bytes ${tailStart}-${tailEnd}/${size}`) return null;
   if (first.headers.etag && last.headers.etag && first.headers.etag !== last.headers.etag) return null;
@@ -117,8 +119,9 @@ function toWebVtt(value) {
 
 const openSubtitlesHost = host => host === 'opensubtitles.com' || host.endsWith('.opensubtitles.com');
 
-function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS } = {}) {
+function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS, extractEmbedded } = {}) {
   const tickets = new Map(), cached = new Map(), byFileHash = new Map(), inFlight = new Map(), hashJobs = new Map();
+  const embeddedCache = new Map(), embeddedJobs = new Map();
   let providerCooldown = 0;
   const prune = (map, max) => {
     for (const [key, item] of map) if (item.expires <= now()) map.delete(key);
@@ -132,6 +135,25 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
     const entry = map.get(key);
     return entry && entry.expires > now() ? entry.value : null;
   };
+  function embeddedResult(key, url) {
+    const hit = cacheHit(embeddedCache, key);
+    if (hit) return hit;
+    if (embeddedJobs.has(key) || embeddedJobs.size >= 1) return result('embedded_pending');
+    const job = Promise.resolve().then(() => extractEmbedded(url)).then(value => {
+      const vtt = typeof value === 'string' && toWebVtt(value);
+      const outcome = vtt && Buffer.byteLength(vtt) <= MAX_TEXT
+        ? result('embedded_matched', [{ language: 'en', label: 'English (Embedded)', vtt }])
+        : result('embedded_unavailable');
+      remember(embeddedCache, key, outcome, vtt ? 6 * 60 * 60_000 : 5 * 60_000);
+    }).catch(error => {
+      const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english'].includes(error?.code)
+        ? error.code : 'embedded_unavailable';
+      remember(embeddedCache, key, result(status), 5 * 60_000);
+    })
+      .finally(() => embeddedJobs.delete(key));
+    embeddedJobs.set(key, job);
+    return result('embedded_pending');
+  }
   async function lookup(hash, signal) {
     const hit = cacheHit(byFileHash, hash);
     if (hit) return hit;
@@ -177,38 +199,53 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
   }
   return {
     issue(url, device, section) {
-      if (!apiKey || !url || section === 'adult') return null;
+      if ((!apiKey && !extractEmbedded) || !url || section === 'adult') return null;
       prune(tickets, 512);
       const id = randomBytes(18).toString('base64url');
-      tickets.set(id, { url, device: String(device), section, expires: now() + 120_000 });
+      tickets.set(id, { url, device: String(device), section, expires: now() + (extractEmbedded ? 240_000 : 120_000) });
       return id;
     },
     readTicket(id, device) {
       const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
       return record && record.expires > now() && record.device === String(device) ? record : null;
     },
-    async find(url) {
+    async find(url, { pollEmbedded = false } = {}) {
       const key = createHash('sha256').update(url).digest('hex');
+      let embeddedStatus;
+      if (extractEmbedded) {
+        const embedded = embeddedResult(key, url);
+        if (embedded.status === 'embedded_matched' || (pollEmbedded && embedded.status === 'embedded_pending')) return embedded;
+        embeddedStatus = embedded.status;
+      }
+      const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus } : outcome;
+      if (!apiKey) return annotate(result('embedded_unavailable'));
       const hit = cacheHit(cached, key);
-      if (hit) return hit;
-      if (inFlight.has(key)) return inFlight.get(key);
-      if (inFlight.size >= 2) return result('busy');
+      if (hit) return annotate(hit);
+      if (inFlight.has(key)) return annotate(await inFlight.get(key));
+      if (inFlight.size >= 2) return annotate(result('busy'));
       const fingerprintSignal = AbortSignal.timeout(FINGERPRINT_MS);
+      let fingerprintRange;
       const work = (async () => {
         let hash, timedOut = false;
-        try { hash = await fingerprint(url, fingerprintSignal, read, sampleAttemptMs); }
+        try { hash = await fingerprint(url, fingerprintSignal, read, sampleAttemptMs, (range) => { fingerprintRange = range; }); }
         catch (error) { timedOut = ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'ETIMEDOUT' || error.httpStatus === 408; }
-        const outcome = hash ? await lookup(hash, AbortSignal.timeout(PROVIDER_MS))
-          : result(timedOut || fingerprintSignal.aborted ? 'fingerprint_timeout' : 'fingerprint_unavailable');
+        if (hash) fingerprintRange = undefined;
+        const outcome = hash ? await lookup(hash, AbortSignal.timeout(PROVIDER_MS)) : {
+          ...result(timedOut || fingerprintSignal.aborted ? 'fingerprint_timeout' : 'fingerprint_unavailable'),
+          ...(fingerprintRange ? { fingerprintRange } : {}),
+        };
         const ttl = outcome.status === 'matched' ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' ? 10 * 60_000 : 30_000;
         remember(cached, key, outcome, ttl);
         return outcome;
       })();
       let timeout;
-      const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve(result('lookup_timeout')), FINGERPRINT_MS + PROVIDER_MS + 500); });
+      const deadline = new Promise(resolve => {
+        timeout = setTimeout(() => resolve(fingerprintRange
+          ? { ...result('fingerprint_timeout'), fingerprintRange } : result('lookup_timeout')), FINGERPRINT_MS + PROVIDER_MS + 500);
+      });
       const job = Promise.race([work, deadline]).finally(() => { clearTimeout(timeout); inFlight.delete(key); });
       inFlight.set(key, job);
-      return job;
+      return annotate(await job);
     },
   };
 }

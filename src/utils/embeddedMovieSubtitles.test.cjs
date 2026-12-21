@@ -1,0 +1,90 @@
+const assert = require('node:assert/strict');
+const { spawnSync } = require('node:child_process');
+const fs = require('node:fs/promises');
+const os = require('node:os');
+const path = require('node:path');
+const { Readable } = require('node:stream');
+const { setImmediate: tick } = require('node:timers/promises');
+const test = require('node:test');
+const { createEmbeddedExtractor, englishTextTrack } = require('./embeddedMovieSubtitles.cjs');
+const { createAutomaticSubtitles } = require('./automaticMovieSubtitles.cjs');
+
+const sample = 'WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nCaption fixture\n';
+test('prefers default English text and rejects forced, commentary and image tracks', () => {
+  const track = (index, language, codec_name, disposition = {}) => ({ index, codec_name, tags: { language }, disposition });
+  assert.equal(englishTextTrack([
+    track(1, 'spa', 'subrip', { default: 1 }), track(2, 'eng', 'hdmv_pgs_subtitle', { default: 1 }),
+    track(3, 'eng', 'subrip', { forced: 1 }), track(4, 'eng', 'ass', { comment: 1 }),
+    track(5, 'en', 'mov_text'), track(27, 'eng', 'subrip', { default: 1 }),
+  ]).index, 27);
+});
+
+test('queues once for an exact source and never calls the provider after extraction', async () => {
+  let resolve, calls = 0;
+  const extractor = createAutomaticSubtitles({
+    apiKey: 'test', read: async () => assert.fail('provider must not run'),
+    extractEmbedded() { calls++; return new Promise(done => { resolve = done; }); },
+  });
+  const url = 'https://example.com/one.mkv', mode = { pollEmbedded: true };
+  assert.ok(extractor.issue(url, 'device', 'series'));
+  assert.equal(extractor.issue(url, 'device', 'adult'), null);
+  assert.equal((await extractor.find(url, mode)).status, 'embedded_pending');
+  assert.equal((await extractor.find(url, mode)).status, 'embedded_pending');
+  assert.equal(calls, 1);
+  resolve(sample);
+  await tick();
+  const result = await extractor.find(url, mode);
+  assert.equal(result.status, 'embedded_matched');
+  assert.equal(result.subtitleTracks[0].vtt, sample);
+  assert.equal((await extractor.find('https://example.com/two.mkv', mode)).status, 'embedded_pending');
+});
+
+test('an extraction failure still runs the existing exact-match fallback', async () => {
+  let samples = 0, searched = false;
+  const size = 131072;
+  const extractor = createAutomaticSubtitles({
+    apiKey: 'test',
+    async extractEmbedded() { throw new Error('media unavailable'); },
+    async read(url, { range }) {
+      if (range) {
+        samples++;
+        return { buffer: Buffer.alloc(65536), headers: { 'content-range': `${range.replace('=', ' ')}/${size}` } };
+      }
+      searched = new URL(url).searchParams.get('moviehash_match') === 'only';
+      return { buffer: Buffer.from('{"data":[]}'), headers: {} };
+    },
+  });
+  const url = 'https://example.com/one.mkv', mode = { pollEmbedded: true };
+  assert.equal((await extractor.find(url, mode)).status, 'embedded_pending');
+  await tick();
+  assert.equal((await extractor.find(url, mode)).status, 'no_exact_english_match');
+  assert.equal(samples, 2);
+  assert.ok(searched);
+});
+
+test('extracts real Matroska captions through the range relay and enforces its byte cap', async t => {
+  if (['ffmpeg', 'ffprobe'].some(binary => spawnSync(binary, ['-version']).status !== 0)) {
+    return t.skip('ffmpeg and ffprobe are required for the media fixture');
+  }
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'embedded-captions-'));
+  t.after(() => fs.rm(dir, { recursive: true, force: true }));
+  const captions = path.join(dir, 'sample.srt'), movie = path.join(dir, 'sample.mkv');
+  await fs.writeFile(captions, '1\n00:00:00,500 --> 00:00:01,500\nCaption fixture\n');
+  const fixture = spawnSync('ffmpeg', ['-v', 'error', '-f', 'lavfi', '-i', 'color=size=64x64:rate=10:duration=2',
+    '-i', captions, '-c:v', 'ffv1', '-c:s', 'srt', '-metadata:s:s:0', 'language=eng',
+    '-disposition:s:0', 'default', movie], { encoding: 'utf8' });
+  assert.equal(fixture.status, 0, fixture.stderr);
+  const data = await fs.readFile(movie);
+  const open = async (_url, range) => {
+    const start = Number(/^bytes=(\d+)-$/.exec(range)[1]);
+    const body = Readable.from([data.subarray(start)]);
+    body.statusCode = 206;
+    body.headers = { 'content-range': `bytes ${start}-${data.length - 1}/${data.length}`,
+      'content-length': String(data.length - start), etag: '"fixture"' };
+    return body;
+  };
+  const url = 'https://example.com/movie.mkv';
+  assert.match(await createEmbeddedExtractor({ open })(url), /Caption fixture/);
+  await assert.rejects(createEmbeddedExtractor({ open, maxBytes: 32 })(url), { code: 'embedded_limit' });
+  assert.equal(await createEmbeddedExtractor({ open })('https://example.com/feed.m3u8'), null);
+});

@@ -58,3 +58,29 @@ English result, and `provider_access_denied`, `provider_limited`,
 `unsupported_subtitle_format` means a match was returned but could not produce
 usable WebVTT. `matched` means a track was returned. The field is diagnostic
 only and contains no provider links, credentials, or raw errors.
+
+For fingerprint errors, `subtitleFingerprintRange` identifies the failed sample:
+`first_64k` is bytes 0 through 65535; `last_64k` uses the explicit final byte
+offsets derived from the first response. Provider outcomes do not include this
+field. No video URL or exact final file offset is included in the diagnostics.
+
+## Embedded English captions
+
+For Movie, Series and Anime sources, install FFmpeg and FFprobe on the API host
+and set `MOVIE_EMBEDDED_SUBTITLES=1`. The client must support polling the
+subtitle endpoint to receive a cold extraction without reopening the title.
+A registered English sidecar still takes precedence. The API then tries a
+non-forced English text track from the exact file (preferring the default
+track), and falls back to OpenSubtitles when extraction fails or finds no
+matching track. Image subtitles and HLS/DASH are not extracted.
+
+The API runs one extraction at a time and caches successful WebVTT in memory.
+Extraction is limited to 90 seconds, 64 requests, 256 KiB of subtitle output and
+1 GiB of media reads by default. `MOVIE_EMBEDDED_SUBTITLES_MAX_MIB` can be set from
+64 to 8192. Large interleaved files may hit a limit before the full track can be
+extracted; partial results are not published. The media tools never receive the
+upstream URL. A loopback relay validates and limits reads separately from the
+playback stream. The existing subtitle endpoint returns `embedded_pending`
+to polling clients while work is running, and `embedded_matched` on success.
+Fallback responses include `subtitleEmbeddedStatus`, such as
+`embedded_no_english`, `embedded_limit`, or `embedded_timeout`.

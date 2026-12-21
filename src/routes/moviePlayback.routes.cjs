@@ -7,7 +7,12 @@ const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
 const { readMovieSubtitles } = require('../utils/movieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
+const { createEmbeddedExtractor } = require('../utils/embeddedMovieSubtitles.cjs');
+const embeddedMiB = Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024);
 const automaticSubtitles = createAutomaticSubtitles({
+  extractEmbedded: process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? createEmbeddedExtractor({
+    maxBytes: (Number.isSafeInteger(embeddedMiB) && embeddedMiB >= 64 && embeddedMiB <= 8192 ? embeddedMiB : 1024) * 1024 ** 2,
+  }) : undefined,
   apiKey: process.env.OPENSUBTITLES_API_KEY,
   agent: process.env.OPENSUBTITLES_USER_AGENT,
 });
@@ -49,8 +54,10 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
   try {
     const settings = await readMovieSettings(req.device.device_id);
     requireCatalogAccess(settings, record.section);
-    const lookup = await automaticSubtitles.find(record.url);
-    return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status });
+    const lookup = await automaticSubtitles.find(record.url, { pollEmbedded: req.body?.pollEmbedded === true });
+    return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
+      ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
+      ...(lookup.fingerprintRange ? { subtitleFingerprintRange: lookup.fingerprintRange } : {}) });
   } catch (error) {
     return res.status(error.status || 502).json({ error: 'Subtitle lookup unavailable' });
   }

@@ -45,7 +45,8 @@ test('only a confirmed full English match is fetched and converted without sendi
 test('no compatible range or exact match leaves playback without an automatic track', async () => {
   for (const badRange of [false, true]) {
     const { provider, calls } = fixture([english({ moviehash_match: false })], badRange);
-    assert.deepEqual(await provider.find(url), { status: badRange ? 'fingerprint_unavailable' : 'no_exact_english_match', subtitleTracks: [] });
+    assert.deepEqual(await provider.find(url), { status: badRange ? 'fingerprint_unavailable' : 'no_exact_english_match', subtitleTracks: [],
+      ...(badRange ? { fingerprintRange: 'last_64k' } : {}) });
     assert.equal(calls.length, badRange ? 2 : 3);
   }
   assert.equal(toWebVtt('WEBVTT\n\nno cues'), null);
@@ -101,5 +102,20 @@ test('an exhausted media timeout stays distinct from a provider timeout', async 
     } });
     const result = await client.find(url);
     assert.equal(result.status, providerTimeout ? 'provider_unavailable' : 'fingerprint_timeout');
+    assert.equal(result.fingerprintRange, providerTimeout ? undefined : 'first_64k');
   }
+});
+
+test('a timeout on the explicit tail range is reported separately and survives the cache', async () => {
+  let calls = 0;
+  const client = createAutomaticSubtitles({ apiKey: 'fixture', async read(_value, options) {
+    calls++;
+    if (options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
+    assert.equal(options.range, 'bytes=65536-131071');
+    throw new DOMException('private upstream details', 'TimeoutError');
+  } });
+  const expected = { status: 'fingerprint_timeout', subtitleTracks: [], fingerprintRange: 'last_64k' };
+  assert.deepEqual(await client.find(url), expected);
+  assert.deepEqual(await client.find(url), expected);
+  assert.equal(calls, 3);
 });
