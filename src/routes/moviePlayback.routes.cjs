@@ -11,6 +11,8 @@ const { createEmbeddedExtractor } = require('../utils/embeddedMovieSubtitles.cjs
 const embeddedMiB = Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024);
 const automaticSubtitles = createAutomaticSubtitles({
   extractEmbedded: process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? createEmbeddedExtractor({
+    ffmpeg: process.env.MOVIE_EMBEDDED_FFMPEG || undefined,
+    ffprobe: process.env.MOVIE_EMBEDDED_FFPROBE || undefined,
     maxBytes: (Number.isSafeInteger(embeddedMiB) && embeddedMiB >= 64 && embeddedMiB <= 8192 ? embeddedMiB : 1024) * 1024 ** 2,
   }) : undefined,
   apiKey: process.env.OPENSUBTITLES_API_KEY,

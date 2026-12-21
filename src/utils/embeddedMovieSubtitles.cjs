@@ -11,6 +11,8 @@ const { publicAddress } = require('./scraperHttp.cjs');
 const MAX_VTT = 256 * 1024;
 const TEXT = new Set(['subrip', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
+const RETRY_STATUS = new Set([408, 502, 503, 504]);
+const RETRY_CODE = new Set(['EAI_AGAIN', 'ECONNRESET', 'ETIMEDOUT']);
 const extractionError = code => Object.assign(new Error('Embedded caption extraction stopped'), { code });
 
 function englishTextTrack(streams) {
@@ -41,7 +43,7 @@ async function openMedia(value, range, signal, redirects = 0) {
       catch (error) { reject(error); }
     });
     req.on('error', reject);
-    req.setTimeout(8000, () => req.destroy(new Error('Caption media read timeout')));
+    req.setTimeout(8000, () => req.destroy(extractionError('ETIMEDOUT')));
   });
 }
 
@@ -64,10 +66,24 @@ function collect(binary, args, signal, max) {
     child.on('error', cause => { error = cause; });
     child.on('close', code => {
       if (overflow) return reject(extractionError('embedded_limit'));
+      if (error?.code === 'ENOENT' || error?.code === 'EACCES') return reject(extractionError('embedded_dependency_unavailable'));
       if (code !== 0 || error) return reject(new Error('Caption process failed'));
       resolve(Buffer.concat(chunks).toString('utf8'));
     });
   });
+}
+
+async function openWithRetry(open, url, range, signal) {
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted();
+    try {
+      const response = await open(url, range, signal);
+      if (attempt || !RETRY_STATUS.has(response.statusCode)) return response;
+      response.destroy();
+    } catch (error) {
+      if (attempt || signal.aborted || !RETRY_CODE.has(error.code)) throw error;
+    }
+  }
 }
 
 function createEmbeddedExtractor({
@@ -82,7 +98,8 @@ function createEmbeddedExtractor({
     const { signal } = controller;
     const deadline = setTimeout(() => controller.abort(), timeoutMs);
     const path = '/' + randomBytes(18).toString('hex');
-    let bytes = 0, requests = 0, fileSize, etag, invalid = false, limitReached = false;
+    let bytes = 0, requests = 0, fileSize, etag, upstreamFailure, limitReached = false;
+    let phase = 'embedded_loopback_failed';
     // The media tools only see this loopback URL. Node validates and pins all upstream requests.
     const relay = http.createServer(async (req, res) => {
       if (req.method !== 'GET' || req.url !== path) { res.writeHead(404).end(); return; }
@@ -90,7 +107,7 @@ function createEmbeddedExtractor({
       const offset = /^bytes=(\d+)-$/.exec(range);
       if (!offset || ++requests > 64) {
         limitReached ||= requests > 64;
-        invalid = true;
+        upstreamFailure ||= 'embedded_range_rejected';
         res.writeHead(416).end();
         return;
       }
@@ -98,19 +115,24 @@ function createEmbeddedExtractor({
       res.once('close', () => transfer.abort());
       let upstream;
       try {
-        upstream = await open(url, range, AbortSignal.any([signal, transfer.signal]));
-        upstream.once('aborted', () => { if (!transfer.signal.aborted) invalid = true; });
+        upstream = await openWithRetry(open, url, range, AbortSignal.any([signal, transfer.signal]));
+        upstream.once('aborted', () => { if (!transfer.signal.aborted) upstreamFailure ||= 'embedded_upstream_interrupted'; });
+        if ([401, 403].includes(upstream.statusCode)) throw extractionError('embedded_upstream_denied');
+        if (upstream.statusCode === 404 || upstream.statusCode === 410) throw extractionError('embedded_upstream_unavailable');
+        if (RETRY_STATUS.has(upstream.statusCode)) {
+          throw extractionError(upstream.statusCode === 408 || upstream.statusCode === 504
+            ? 'embedded_upstream_timeout' : 'embedded_upstream_unavailable');
+        }
         const { headers, statusCode } = upstream;
         const partial = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(headers['content-range'] || '');
         const size = Number(partial ? partial[3] : headers['content-length']);
         const wanted = Number(offset[1]);
         if (!Number.isSafeInteger(size) || size <= 0 || !Number.isSafeInteger(wanted) ||
             (statusCode === 206 ? !partial || Number(partial[1]) !== wanted || Number(partial[2]) !== size - 1 ||
-              Number(headers['content-length']) !== size - wanted || wanted >= size : statusCode !== 200 || wanted !== 0) ||
+              (headers['content-length'] !== undefined && Number(headers['content-length']) !== size - wanted) || wanted >= size : statusCode !== 200 || wanted !== 0) ||
             (headers['content-encoding'] && headers['content-encoding'] !== 'identity') ||
             (fileSize !== undefined && size !== fileSize) || (etag && etag !== headers.etag)) {
-          invalid = true;
-          throw new Error('Invalid caption media response');
+          throw extractionError('embedded_range_rejected');
         }
         fileSize = size;
         etag ||= headers.etag;
@@ -120,15 +142,17 @@ function createEmbeddedExtractor({
         const limit = new Transform({ transform(chunk, _encoding, next) {
           bytes += chunk.length;
           if (bytes > maxBytes) {
-            invalid = true;
             limitReached = true;
             next(new Error('Caption media budget reached'));
           } else next(null, chunk);
         } });
         await pipeline(upstream, limit, res);
-      } catch {
+      } catch (error) {
+        if (!transfer.signal.aborted) upstreamFailure ||= error.code === 'ETIMEDOUT' ? 'embedded_upstream_timeout'
+          : ['embedded_upstream_timeout', 'embedded_upstream_unavailable', 'embedded_upstream_denied',
+            'embedded_range_rejected'].includes(error.code)
+            ? error.code : 'embedded_upstream_unavailable';
         upstream?.destroy();
-        if (!transfer.signal.aborted) invalid = true;
         if (!res.headersSent) res.writeHead(502).end();
         else res.destroy();
       }
@@ -140,18 +164,22 @@ function createEmbeddedExtractor({
       });
       const local = `http://127.0.0.1:${relay.address().port}${path}`;
       const input = ['-protocol_whitelist', 'http,tcp', '-format_whitelist', 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2'];
+      phase = 'embedded_probe_failed';
       const info = await run(ffprobe, ['-v', 'error', ...input, '-select_streams', 's', '-show_streams', '-of', 'json', local], signal, 512 * 1024);
       const track = englishTextTrack(JSON.parse(info).streams);
-      if (invalid) throw extractionError('embedded_unavailable');
+      if (upstreamFailure) throw extractionError(upstreamFailure);
       if (!track) throw extractionError('embedded_no_english');
+      phase = 'embedded_conversion_failed';
       const vtt = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', ...input, '-i', local,
         '-map', `0:${track.index}`, '-c:s', 'webvtt', '-f', 'webvtt', 'pipe:1'], signal, MAX_VTT);
-      if (invalid) throw extractionError('embedded_unavailable');
+      if (upstreamFailure) throw extractionError(upstreamFailure);
       return vtt;
     } catch (error) {
       if (signal.aborted) throw extractionError('embedded_timeout');
       if (limitReached) throw extractionError('embedded_limit');
-      throw error;
+      if (upstreamFailure) throw extractionError(upstreamFailure);
+      if (['embedded_limit', 'embedded_dependency_unavailable', 'embedded_no_english'].includes(error.code)) throw error;
+      throw extractionError(phase);
     } finally {
       clearTimeout(deadline);
       controller.abort();

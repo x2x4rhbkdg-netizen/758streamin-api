@@ -84,3 +84,12 @@ playback stream. The existing subtitle endpoint returns `embedded_pending`
 to polling clients while work is running, and `embedded_matched` on success.
 Fallback responses include `subtitleEmbeddedStatus`, such as
 `embedded_no_english`, `embedded_limit`, or `embedded_timeout`.
+
+If the API service cannot find the tools on its PATH, set absolute paths with
+`MOVIE_EMBEDDED_FFMPEG` and `MOVIE_EMBEDDED_FFPROBE`.
+`embedded_dependency_unavailable` means a tool could not start.
+`embedded_probe_failed` and `embedded_conversion_failed` distinguish the two
+processing phases. `embedded_range_rejected` identifies an invalid or
+inconsistent media range; `embedded_upstream_timeout` means the media origin
+timed out, separately from the overall extraction deadline. Transient media
+request failures are retried once before falling back.

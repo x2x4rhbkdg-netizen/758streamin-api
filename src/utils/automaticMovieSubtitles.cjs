@@ -146,7 +146,10 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         : result('embedded_unavailable');
       remember(embeddedCache, key, outcome, vtt ? 6 * 60 * 60_000 : 5 * 60_000);
     }).catch(error => {
-      const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english'].includes(error?.code)
+      const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english', 'embedded_dependency_unavailable',
+        'embedded_loopback_failed', 'embedded_probe_failed', 'embedded_conversion_failed', 'embedded_range_rejected',
+        'embedded_upstream_timeout', 'embedded_upstream_unavailable', 'embedded_upstream_denied',
+        'embedded_upstream_interrupted'].includes(error?.code)
         ? error.code : 'embedded_unavailable';
       remember(embeddedCache, key, result(status), 5 * 60_000);
     })

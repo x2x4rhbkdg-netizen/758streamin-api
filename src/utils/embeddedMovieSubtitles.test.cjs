@@ -44,7 +44,7 @@ test('an extraction failure still runs the existing exact-match fallback', async
   const size = 131072;
   const extractor = createAutomaticSubtitles({
     apiKey: 'test',
-    async extractEmbedded() { throw new Error('media unavailable'); },
+    async extractEmbedded() { throw Object.assign(new Error('media unavailable'), { code: 'embedded_upstream_timeout' }); },
     async read(url, { range }) {
       if (range) {
         samples++;
@@ -57,7 +57,9 @@ test('an extraction failure still runs the existing exact-match fallback', async
   const url = 'https://example.com/one.mkv', mode = { pollEmbedded: true };
   assert.equal((await extractor.find(url, mode)).status, 'embedded_pending');
   await tick();
-  assert.equal((await extractor.find(url, mode)).status, 'no_exact_english_match');
+  const fallback = await extractor.find(url, mode);
+  assert.equal(fallback.status, 'no_exact_english_match');
+  assert.equal(fallback.embeddedStatus, 'embedded_upstream_timeout');
   assert.equal(samples, 2);
   assert.ok(searched);
 });
@@ -84,7 +86,23 @@ test('extracts real Matroska captions through the range relay and enforces its b
     return body;
   };
   const url = 'https://example.com/movie.mkv';
-  assert.match(await createEmbeddedExtractor({ open })(url), /Caption fixture/);
+  let attempts = 0;
+  const transientThenChunked = async (...args) => {
+    if (++attempts === 1) throw Object.assign(new Error('temporary upstream failure'), { code: 'ETIMEDOUT' });
+    const response = await open(...args);
+    delete response.headers['content-length'];
+    return response;
+  };
+  assert.match(await createEmbeddedExtractor({ open: transientThenChunked })(url), /Caption fixture/);
+  assert.ok(attempts >= 3);
+  await assert.rejects(createEmbeddedExtractor({ open, ffprobe: path.join(dir, 'missing-ffprobe') })(url),
+    { code: 'embedded_dependency_unavailable' });
+  let retries = 0;
+  await assert.rejects(createEmbeddedExtractor({ open: async () => {
+    retries++;
+    return Object.assign(Readable.from([]), { statusCode: 504, headers: {} });
+  } })(url), { code: 'embedded_upstream_timeout' });
+  assert.equal(retries, 2);
   await assert.rejects(createEmbeddedExtractor({ open, maxBytes: 32 })(url), { code: 'embedded_limit' });
   assert.equal(await createEmbeddedExtractor({ open })('https://example.com/feed.m3u8'), null);
 });
