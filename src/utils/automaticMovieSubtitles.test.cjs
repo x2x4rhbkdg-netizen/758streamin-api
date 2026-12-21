@@ -17,7 +17,7 @@ function fixture(entries, badRange = false) {
   const provider = createAutomaticSubtitles({ apiKey: 'test-key', now: () => time, async read(value, options) {
     calls.push({ value, options });
     if (options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
-    if (options.range === 'bytes=-65536') return { buffer: end, headers: { 'content-range': badRange ? 'bytes 65535-131070/131072' : 'bytes 65536-131071/131072' } };
+    if (options.range === 'bytes=65536-131071') return { buffer: end, headers: { 'content-range': badRange ? 'bytes 65535-131070/131072' : 'bytes 65536-131071/131072' } };
     if (value.includes('/subtitles?')) return { buffer: Buffer.from(JSON.stringify({ data: entries })) };
     if (value.endsWith('/download')) return { buffer: Buffer.from(JSON.stringify({ link: 'https://www.opensubtitles.com/download/example', remaining: 1 })) };
     return { buffer: Buffer.from(srt) };
@@ -67,9 +67,39 @@ test('provider errors are distinct from a successful search with no match', asyn
   for (const [httpStatus, expected] of [[401, 'provider_access_denied'], [429, 'provider_limited'], [503, 'provider_unavailable']]) {
     const client = createAutomaticSubtitles({ apiKey: 'fixture', async read(_value, options) {
       if (options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
-      if (options.range === 'bytes=-65536') return { buffer: end, headers: { 'content-range': 'bytes 65536-131071/131072' } };
+      if (options.range === 'bytes=65536-131071') return { buffer: end, headers: { 'content-range': 'bytes 65536-131071/131072' } };
       throw Object.assign(new Error('private upstream details'), { httpStatus });
     } });
     assert.deepEqual(await client.find(url), { status: expected, subtitleTracks: [] });
+  }
+});
+
+test('a transient tail timeout retries only the tail with explicit offsets and a new request signal', async () => {
+  const calls = [];
+  let previousSignal;
+  const client = createAutomaticSubtitles({ apiKey: 'fixture', async read(value, options) {
+    calls.push(options.range || new URL(value).pathname);
+    if (options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
+    if (options.range === 'bytes=65536-131071') {
+      if (!previousSignal) { previousSignal = options.signal; throw new DOMException('sample timeout','AbortError'); }
+      assert.notEqual(options.signal, previousSignal);
+      return { buffer: end, headers: { 'content-range': 'bytes 65536-131071/131072' } };
+    }
+    return { buffer: Buffer.from('{"data":[]}') };
+  } });
+  const result = await client.find(url);
+  assert.equal(result.status, 'no_exact_english_match');
+  assert.deepEqual(calls, ['bytes=0-65535', 'bytes=65536-131071', 'bytes=65536-131071', '/api/v1/subtitles']);
+});
+
+test('an exhausted media timeout stays distinct from a provider timeout', async () => {
+  for (const providerTimeout of [false, true]) {
+    const client = createAutomaticSubtitles({ apiKey: 'fixture', async read(_value, options) {
+      if (providerTimeout && options.range === 'bytes=0-65535') return { buffer: start, headers: { 'content-range': 'bytes 0-65535/131072' } };
+      if (providerTimeout && options.range === 'bytes=65536-131071') return { buffer: end, headers: { 'content-range': 'bytes 65536-131071/131072' } };
+      throw new DOMException('fixture timeout','TimeoutError');
+    } });
+    const result = await client.find(url);
+    assert.equal(result.status, providerTimeout ? 'provider_unavailable' : 'fingerprint_timeout');
   }
 });

@@ -6,6 +6,9 @@ const { createPinnedLookup } = require('./pinnedLookup.cjs');
 
 const SAMPLE = 64 * 1024;
 const MAX_TEXT = 256 * 1024;
+const FINGERPRINT_MS = 14_000;
+const SAMPLE_ATTEMPT_MS = 5_000;
+const PROVIDER_MS = 7_000;
 const API = 'https://api.opensubtitles.com/api/v1';
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 const result = (status, subtitleTracks = []) => ({ status, subtitleTracks });
@@ -66,16 +69,30 @@ function movieHash(size, first, last) {
   return BigInt.asUintN(64, sum).toString(16).padStart(16, '0');
 }
 
-async function fingerprint(url, signal, read) {
+async function readSample(url, range, signal, read, attemptMs) {
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const attemptSignal = AbortSignal.any([signal, AbortSignal.timeout(attemptMs)]);
+    try {
+      return await read(url, { signal: attemptSignal, max: SAMPLE, range, redirects: 2 });
+    } catch (error) {
+      const transient = error.name === 'AbortError' || error.name === 'TimeoutError' ||
+        ['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(error.code) || [408, 502, 503, 504].includes(error.httpStatus);
+      if (attempt || signal.aborted || !transient) throw error;
+    }
+  }
+}
+
+async function fingerprint(url, signal, read, attemptMs) {
   if (/\.m3u8$/i.test(new URL(url).pathname)) return null;
-  const [first, last] = await Promise.all([
-    read(url, { signal, max: SAMPLE, range: `bytes=0-${SAMPLE - 1}`, redirects: 2 }),
-    read(url, { signal, max: SAMPLE, range: `bytes=-${SAMPLE}`, redirects: 2 }),
-  ]);
+  const first = await readSample(url, `bytes=0-${SAMPLE - 1}`, signal, read, attemptMs);
   const initial = /^bytes 0-65535\/(\d+)$/.exec(first.headers['content-range']);
-  const tail = /^bytes (\d+)-(\d+)\/(\d+)$/.exec(last.headers['content-range']);
   const size = Number(initial?.[1]);
-  if (!Number.isSafeInteger(size) || !tail || +tail[1] !== size - SAMPLE || +tail[2] !== size - 1 || +tail[3] !== size) return null;
+  if (!Number.isSafeInteger(size) || size < SAMPLE * 2 || first.buffer.length !== SAMPLE) return null;
+  // Some origins accept explicit offsets even when suffix ranges stall or are unsupported.
+  const tailStart = size - SAMPLE;
+  const tailEnd = size - 1;
+  const last = await readSample(url, `bytes=${tailStart}-${tailEnd}`, signal, read, attemptMs);
+  if (last.headers['content-range'] !== `bytes ${tailStart}-${tailEnd}/${size}`) return null;
   if (first.headers.etag && last.headers.etag && first.headers.etag !== last.headers.etag) return null;
   return movieHash(size, first.buffer, last.buffer);
 }
@@ -100,7 +117,7 @@ function toWebVtt(value) {
 
 const openSubtitlesHost = host => host === 'opensubtitles.com' || host.endsWith('.opensubtitles.com');
 
-function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now } = {}) {
+function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS } = {}) {
   const tickets = new Map(), cached = new Map(), byFileHash = new Map(), inFlight = new Map(), hashJobs = new Map();
   let providerCooldown = 0;
   const prune = (map, max) => {
@@ -176,17 +193,19 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       if (hit) return hit;
       if (inFlight.has(key)) return inFlight.get(key);
       if (inFlight.size >= 2) return result('busy');
-      const signal = AbortSignal.timeout(8000);
+      const fingerprintSignal = AbortSignal.timeout(FINGERPRINT_MS);
       const work = (async () => {
-        let hash;
-        try { hash = await fingerprint(url, signal, read); } catch { /* Redact upstream errors. */ }
-        const outcome = hash ? await lookup(hash, signal) : result(signal.aborted ? 'fingerprint_timeout' : 'fingerprint_unavailable');
+        let hash, timedOut = false;
+        try { hash = await fingerprint(url, fingerprintSignal, read, sampleAttemptMs); }
+        catch (error) { timedOut = ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'ETIMEDOUT' || error.httpStatus === 408; }
+        const outcome = hash ? await lookup(hash, AbortSignal.timeout(PROVIDER_MS))
+          : result(timedOut || fingerprintSignal.aborted ? 'fingerprint_timeout' : 'fingerprint_unavailable');
         const ttl = outcome.status === 'matched' ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' ? 10 * 60_000 : 30_000;
         remember(cached, key, outcome, ttl);
         return outcome;
       })();
       let timeout;
-      const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve(result('lookup_timeout')), 8500); });
+      const deadline = new Promise(resolve => { timeout = setTimeout(() => resolve(result('lookup_timeout')), FINGERPRINT_MS + PROVIDER_MS + 500); });
       const job = Promise.race([work, deadline]).finally(() => { clearTimeout(timeout); inFlight.delete(key); });
       inFlight.set(key, job);
       return job;
