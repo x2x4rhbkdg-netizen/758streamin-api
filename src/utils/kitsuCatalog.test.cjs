@@ -135,3 +135,50 @@ test('signed source capabilities bind Kitsu identity and file selection; caller 
   assert.equal(cap.requireDiscoveredSource(7, input).file_name, metadata.file_name);
   assert.throws(() => cap.requireDiscoveredSource(7, { ...input, episode_int: 11 }), { status: 409 });
 });
+
+test('related seasons and movies follow only safe Kitsu prequel and sequel links', async () => {
+  const relation = (role, id, type = 'anime') => ({ attributes: { role },
+    relationships: { destination: { data: { id: String(id), type } } } });
+  const edges = {
+    1: { data: [relation('sequel', 2), relation('prequel', 4), relation('summary', 5), relation('adaptation', 6, 'manga'), relation('sequel', 7)],
+      included: [edgeMeta(2, { canonicalTitle: 'Season Two', titles: {}, startDate: '2023-07-01' }),
+        edgeMeta(4, { canonicalTitle: 'Prequel Movie', titles: {}, subtype: 'movie', startDate: '2021-12-01' }),
+        edgeMeta(5), edgeMeta(6), edgeMeta(7, { nsfw: true, ageRating: 'R18' })] },
+    2: { data: [relation('prequel', 1), relation('sequel', 3)],
+      included: [edgeMeta(1), edgeMeta(3, { canonicalTitle: 'Season Three', titles: {}, startDate: '2026-01-01' })] },
+    4: { data: [relation('sequel', 1)], included: [edgeMeta(1)] },
+  };
+  const requested = [];
+  const response = await kitsuDetails('kitsu:1', 'series', { includeRelated: true, fetchText: async (url, options) => {
+    const target = new URL(url);
+    const id = /\/anime\/(\d+)\/media-relationships$/.exec(target.pathname)?.[1];
+    if (!id) return target.host === 'kitsu.io' ? JSON.stringify(safe) : JSON.stringify({ meta: { ...meta, releaseInfo: '2020' } });
+    requested.push(id);
+    assert.equal(target.searchParams.get('include'), 'destination');
+    assert.equal(target.searchParams.get('page[limit]'), '20');
+    assert.ok(options.signal);
+    if (!edges[id]) throw Error('A related part is temporarily unreachable');
+    return JSON.stringify(edges[id]);
+  } });
+  assert.deepEqual(response.related_parts.map(part => [part.id, part.type]), [
+    ['kitsu:1', 'series'], ['kitsu:4', 'movie'], ['kitsu:2', 'series'], ['kitsu:3', 'series'],
+  ]);
+  assert.deepEqual(requested.slice().sort(), ['1', '2', '3', '4']);
+  assert.equal(response.episodes[0].video_id, 'kitsu:1:12');
+  assert.deepEqual(response.seasons, [{ number: 1, name: 'Episodes', episode_count: 2 }]);
+});
+
+test('details remain playable if relations fail, and ordinary episode lookups do not fetch them', async () => {
+  let relationCalls = 0;
+  const request = async url => {
+    if (url.includes('/media-relationships')) { relationCalls++; throw Error('Unavailable'); }
+    return fetchText(url);
+  };
+  const ordinary = await kitsuDetails('kitsu:1', 'series', { fetchText: request });
+  assert.equal(ordinary.related_parts, undefined);
+  assert.equal(relationCalls, 0);
+  const enriched = await kitsuDetails('kitsu:1', 'series', { includeRelated: true, fetchText: request });
+  assert.equal(relationCalls, 1);
+  assert.deepEqual(enriched.related_parts.map(part => part.id), ['kitsu:1']);
+  assert.deepEqual(enriched.episodes, ordinary.episodes);
+});

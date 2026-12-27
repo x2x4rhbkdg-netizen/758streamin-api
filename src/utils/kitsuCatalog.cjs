@@ -7,10 +7,11 @@ const minutes = (value) => Math.min(600, Math.max(0, Number.parseInt(String(valu
 function image(value) {
   try { const url = new URL(value); return url.protocol === 'https:' && !url.username && !url.password ? url.href : null; } catch { return null; }
 }
-async function json(url, fetchText) {
+async function json(url, fetchText, signal) {
   const hit = cache.get(url);
   if (fetchText === readText && hit?.expires > Date.now()) return hit.data;
-  const data = JSON.parse(await fetchText(url, new URL(url).hostname === 'kitsu.io' ? { accept: 'application/vnd.api+json' } : {}));
+  const data = JSON.parse(await fetchText(url, { ...(new URL(url).hostname === 'kitsu.io' ? { accept: 'application/vnd.api+json' } : {}),
+    ...(signal ? { signal } : {}) }));
   if (fetchText === readText) {
     if (cache.size >= 150) cache.delete(cache.keys().next().value);
     cache.set(url, { data, expires: Date.now() + 300000 });
@@ -81,7 +82,42 @@ async function kitsuCatalog({ type, category, query, page, genre = '' }, { fetch
   return { page, total_pages: category === 'trending' ? Math.max(1, Math.ceil(data.metas.filter(m => m.type === type).length / 20)) : data.metas.length >= 20 ? Math.min(page + 1, 500) : page,
     items: candidates.filter((m) => m.type === type && allowed.has(m.id)).map(item) };
 }
-async function kitsuDetails(id, type, { fetchText = readText } = {}) {
+async function kitsuRelatedParts(root, fetchText) {
+  const signal = AbortSignal.timeout(3500);
+  const parts = new Map([[root.id, { entry: item(root), date: String(root.releaseInfo || '9999') }]]);
+  const queue = [root.id];
+  let requests = 0;
+  // Follow only official prequel/sequel edges, using public rated anime at each hop.
+  while (queue.length && requests < 8 && !signal.aborted) {
+    const batch = queue.splice(0, Math.min(3, 8 - requests));
+    requests += batch.length;
+    const pages = await Promise.all(batch.map(async id => {
+      const url = new URL(`https://kitsu.io/api/edge/anime/${id.split(':')[1]}/media-relationships`);
+      url.searchParams.set('include', 'destination');
+      url.searchParams.set('page[limit]', '20');
+      try { return await json(url.href, fetchText, signal); } catch { return null; }
+    }));
+    for (const page of pages) {
+      if (!Array.isArray(page?.data) || !Array.isArray(page.included)) continue;
+      const anime = new Map(page.included.slice(0, 60).filter(value => value?.type === 'anime' &&
+        kitsuId(`kitsu:${value.id}`) && value.attributes?.nsfw === false &&
+        ['G', 'PG', 'R'].includes(value.attributes?.ageRating)).map(value => [String(value.id), value]));
+      for (const edge of page.data.slice(0, 20)) {
+        const destination = edge?.relationships?.destination?.data;
+        if (!['prequel', 'sequel'].includes(edge?.attributes?.role) || destination?.type !== 'anime') continue;
+        const value = anime.get(String(destination.id));
+        if (!value) continue;
+        const entry = edgeItem(value);
+        if (parts.has(entry.id) || parts.size >= 20 || !entry.title) continue;
+        parts.set(entry.id, { entry, date: String(value.attributes.startDate || '9999') });
+        queue.push(entry.id);
+      }
+    }
+  }
+  return [...parts.values()].sort((a, b) => a.date.localeCompare(b.date) || a.entry.id.localeCompare(b.entry.id))
+    .map(({ entry }) => entry);
+}
+async function kitsuDetails(id, type, { fetchText = readText, includeRelated = false } = {}) {
   if (!kitsuId(id) || !['movie', 'series'].includes(type)) throw fail('Invalid Kitsu Anime identifier');
   const [response, allowed] = await Promise.all([
     json(`${BASE}meta/${type}/${encodeURIComponent(id)}.json`, fetchText), safeIds([id], fetchText),
@@ -101,6 +137,7 @@ async function kitsuDetails(id, type, { fetchText = readText } = {}) {
   }
   videos.sort((a, b) => a.number - b.number);
   return { ...item(meta), stream_id: id, episodes: videos,
+    ...(includeRelated ? { related_parts: await kitsuRelatedParts(meta, fetchText) } : {}),
     seasons: type === 'series' && videos.length ? [{ number: 1, name: 'Episodes', episode_count: videos.length }] : [] };
 }
 async function canonicalKitsuSearch(input, options) {

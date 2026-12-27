@@ -119,7 +119,7 @@ function createMovieCatalogRouter({ auth = authJwt, readSettings = readMovieSett
     const type = req.query.type || 'movie';
     if (req.catalogSection === 'anime' && String(req.params.id).startsWith('mal:')) return jikanAnimeDetails(req.params.id, type);
     if (req.catalogSection === 'anime' && String(req.params.id).startsWith('anilist:')) return primaryAnimeDetails(req.params.id, type);
-    if (req.catalogSection === 'anime' && String(req.params.id).startsWith('kitsu:')) return animeDetails(req.params.id, type);
+    if (req.catalogSection === 'anime' && String(req.params.id).startsWith('kitsu:')) return animeDetails(req.params.id, type, { includeRelated: true });
     requireTmdb(req);
     const data = await request(req.movieSettings, `${contentType(type)}/${integer(req.params.id)}`, { append_to_response: 'external_ids' });
     if (data.adult) throw bad('Title unavailable', 404);
