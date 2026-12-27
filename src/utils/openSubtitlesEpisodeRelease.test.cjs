@@ -197,3 +197,48 @@ test('release errors identify the failed step without leaking the provider respo
       : { stage: 'download_link', reason: 'provider_http_error', httpStatus: 503 });
   }
 });
+
+test('verified Kitsu parent mapping uses the signed IMDb season rather than the local episode group', async () => {
+  const kitsu = { type: 'series', section: 'anime', kitsu_id: 'kitsu:45857', video_id: 'kitsu:45857:1',
+    season_int: 1, episode_int: 1, mapped_season: 2, mapped_episode: 1 };
+  const file = 'Jujutsu.Kaisen.S02E01.Hidden.Inventory.1080p.WEB-DL-Fixture';
+  const sourceUrl = 'https://cdn.example/' + file + '.mkv';
+  const mapped = episodeReleaseFromSource(kitsu, sourceUrl);
+  assert.equal(mapped.imdb, 12343534);
+  assert.equal(mapped.tmdb, null);
+  assert.equal(mapped.season, 2);
+  assert.equal(mapped.episode, 1);
+  assert.equal(kitsu.season_int, 1);
+  for (const overrides of [{ mapped_season: 1 }, { mapped_episode: 2 }, { video_id: 'kitsu:45857:2' },
+    { episode_int: 24, mapped_episode: 24, video_id: 'kitsu:45857:24' },
+    { kitsu_id: 'kitsu:999', video_id: 'kitsu:999:1', imdb_id: 'tt12343534' }, { section: 'series' }]) {
+    assert.equal(episodeReleaseFromSource({ ...kitsu, ...overrides }, sourceUrl), null);
+  }
+  assert.equal(episodeReleaseFromSource(kitsu, sourceUrl.replace('S02E01', 'S01E01')), null);
+  const match = row(42, { release: file, files: [{ file_id: 42, file_name: file + '.en.srt' }],
+    feature_details: { feature_type: 'Episode', parent_imdb_id: 12343534, season_number: 2, episode_number: 1 } });
+  assert.deepEqual(await findEpisodeRelease(mapped, async query => {
+    assert.equal(query.get('parent_imdb_id'), '12343534');
+    assert.equal(query.get('season_number'), '2');
+    assert.equal(query.get('episode_number'), '1');
+    return page(1, 1, [match]);
+  }), { fileId: 42 });
+});
+
+test('bracketed Anime release fingerprints require the same group, CRC and episode', async () => {
+  const kitsu = { type: 'series', section: 'anime', kitsu_id: 'kitsu:45857', video_id: 'kitsu:45857:1',
+    season_int: 1, episode_int: 1, mapped_season: 2, mapped_episode: 1 };
+  const name = '[Fixture] Jujutsu Kaisen - S02E01 [English Dub] [CR WEB-DL 1080p] [102AE8C4]';
+  const makeSource = (value) => episodeReleaseFromSource(kitsu, 'https://cdn.example/' + encodeURIComponent(value + '.mkv'));
+  const mapped = makeSource(name);
+  assert.ok(mapped);
+  assert.equal(makeSource(name.replace(' [102AE8C4]', '')), null);
+  const asRow = (release) => row(42, { release, files: [{ file_id: 42, file_name: release + '.en.srt' }],
+    feature_details: { feature_type: 'Episode', parent_imdb_id: 12343534, season_number: 2, episode_number: 1 } });
+  assert.deepEqual(await findEpisodeRelease(mapped, async () => page(1, 1, [asRow(name)])), { fileId: 42 });
+  for (const variant of [name.replace('102AE8C4', '102AE8C5'),
+    name.replace('Fixture', 'AnotherGroup'), name.replace('S02E01', 'S02E02')]) {
+    assert.deepEqual(await findEpisodeRelease(mapped, async () => page(1, 1, [asRow(variant)])),
+      { status: 'no_english_release_match' });
+  }
+});

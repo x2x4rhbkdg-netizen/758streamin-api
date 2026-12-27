@@ -130,6 +130,12 @@ requested episode. Season packs require exact release and single-episode
 evidence. Title-only results, conflicting release names, ambiguous results and
 incomplete searches are not downloaded. This does not change the video source.
 
+Kitsu Anime requires a verified parent-series mapping for release fallback.
+The registered Jujutsu Kaisen Season 2 entry (`kitsu:45857`) uses the IMDb
+parent series (`tt12343534`) and its Season 2 episode number only when
+the signed video ID and episode mapping agree. Kitsu playback IDs and numbering
+remain unchanged. Unmapped Kitsu titles still use embedded/exact-file lookup.
+
 A successful response has `subtitleLookupStatus: "release_matched"`. When
 fallback is attempted, `subtitleReleaseStatus` reports its outcome independently
 of the exact-file result. Existing source capabilities created before this

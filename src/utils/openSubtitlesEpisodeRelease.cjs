@@ -18,7 +18,9 @@ function releaseKey(value, season, episode, subtitle = false) {
   if (typeof value !== 'string' || value.length > 350 || /[\x00-\x1f/\\?#]/.test(value)) return null;
   let name = value.trim().replace(subtitle ? SUB_SUFFIX : VIDEO_SUFFIX, '');
   if (subtitle) name = name.replace(/(?:[._ -](?:eng|en|english|sdh))+$/i, '');
-  const group = /-([a-z0-9][a-z0-9_-]{1,31})(?:\])?$/i.exec(name)?.[1];
+  // Bracketed Anime release names must retain both the group and the CRC in the fingerprint.
+  const animeGroup = /^\[([a-z0-9][a-z0-9_-]{1,31})\] .+ \[([a-f0-9]{8})\]$/i.exec(name)?.[1];
+  const group = animeGroup || /-([a-z0-9][a-z0-9_-]{1,31})(?:\])?$/i.exec(name)?.[1];
   // A generic episode filename or an episode pack is not a timing fingerprint.
   const tags = [...name.matchAll(/(?:^|[^a-z0-9])s(\d{1,2})[ ._-]*e(\d{1,3})(?![a-z0-9]|[ ._-]*e\d|[ ._]*-\s*\d)/ig)];
   if (tags.length !== 1 || Number(tags[0][1]) !== season || Number(tags[0][2]) !== episode ||
@@ -28,11 +30,29 @@ function releaseKey(value, season, episode, subtitle = false) {
   return normalized(name.toLowerCase().replace(/s0*(\d+)[ ._-]*e0*(\d+)/i, 's$1e$2'));
 }
 
+// Kitsu 45857 is Jujutsu Kaisen Season 2; IMDb lists its episodes under tt12343534.
+const KITSU_SUBTITLE_SERIES = new Map([
+  ['kitsu:45857', { imdb: 12343534, season: 2, episodeCount: 23 }],
+]);
+function subtitleEpisode(input) {
+  const localSeason = id(input.season_int, 0), localEpisode = id(input.episode_int);
+  if (localSeason === null || !localEpisode) return null;
+  if (input.kitsu_id) {
+    const parent = KITSU_SUBTITLE_SERIES.get(input.kitsu_id);
+    if (input.section !== 'anime' || !parent || localSeason !== 1 || localEpisode > parent.episodeCount ||
+        input.video_id !== `${input.kitsu_id}:${localEpisode}` ||
+        input.mapped_season !== parent.season || input.mapped_episode !== localEpisode) return null;
+    return { tmdb: null, imdb: parent.imdb, season: parent.season, episode: localEpisode };
+  }
+  const tmdb = id(input.tmdb_id), imdb = id(String(input.imdb_id || '').replace(/^tt/i, ''));
+  return tmdb || imdb ? { tmdb, imdb, season: localSeason, episode: localEpisode } : null;
+}
+
 function episodeReleaseFromSource(input, url) {
   if (input?.type !== 'series') return null;
-  const season = id(input.season_int, 0), episode = id(input.episode_int);
-  const tmdb = id(input.tmdb_id), imdb = id(String(input.imdb_id || '').replace(/^tt/i, ''));
-  if (season === null || !episode || (!tmdb && !imdb)) return null;
+  const identity = subtitleEpisode(input);
+  if (!identity) return null;
+  const { tmdb, imdb, season, episode } = identity;
   let file;
   try {
     const source = new URL(url);
