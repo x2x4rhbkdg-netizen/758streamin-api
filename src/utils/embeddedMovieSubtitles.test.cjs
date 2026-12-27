@@ -45,7 +45,7 @@ test('an extraction failure still runs the existing exact-match fallback', async
   const size = 131072;
   const extractor = createAutomaticSubtitles({
     apiKey: 'test',
-    async extractEmbedded() { throw Object.assign(new Error('media budget reached'), { code: 'embedded_limit', limit: 'media_bytes' }); },
+    async extractEmbedded() { throw Object.assign(new Error('media budget reached'), { code: 'embedded_limit', limit: 'media_bytes', phase: 'extraction', mediaLimitBytes: 1024 ** 3 }); },
     async read(url, { range }) {
       if (range) {
         samples++;
@@ -62,6 +62,8 @@ test('an extraction failure still runs the existing exact-match fallback', async
   assert.equal(fallback.status, 'no_exact_english_match');
   assert.equal(fallback.embeddedStatus, 'embedded_limit');
   assert.equal(fallback.embeddedLimit, 'media_bytes');
+  assert.equal(fallback.embeddedPhase, 'extraction');
+  assert.equal(fallback.embeddedEffectiveMediaLimitBytes, 1024 ** 3);
   assert.equal(samples, 2);
   assert.ok(searched);
 });
@@ -192,15 +194,16 @@ test('validated source size raises the budget only after a successful English pr
       'content-range': `bytes ${start}-${size - 1}/${size}`, 'content-length': String(size - start),
     } });
   };
-  const fixture = ({ adaptiveMaxBytes, language = 'eng', extraRead = false, swallowLimit = false, probeOffset = 104 }) => {
+  const fixture = ({ adaptiveMaxBytes, language = 'eng', extraRead = false, swallowLimit = false, probeOffset = 104, seekAllowanceBytes = 0 }) => {
     let conversions = 0;
     return { conversions: () => conversions, extract: createEmbeddedExtractor({
-      maxBytes: 64, adaptiveMaxBytes, open, async run(binary, args) {
+      maxBytes: 64, adaptiveMaxBytes, seekAllowanceBytes, open, async run(binary, args) {
         if (binary === 'ffprobe') {
           await read(args.at(-1), probeOffset);
           return JSON.stringify({ streams: [{ index: 27, codec_name: 'subrip', tags: { language } }] });
         }
         conversions++;
+        assert.ok(args.includes('-nofind_stream_info'));
         const local = args[args.indexOf('-i') + 1];
         try {
           await read(local, 0);
@@ -214,12 +217,14 @@ test('validated source size raises the budget only after a successful English pr
   assert.equal(await adaptive.extract(source), sample);
   const cap = { code: 'embedded_limit', limit: 'media_bytes' };
   await assert.rejects(fixture({ adaptiveMaxBytes: 0 }).extract(source), cap);
-  await assert.rejects(fixture({ adaptiveMaxBytes: 128 }).extract(source), cap);
+  await assert.rejects(fixture({ adaptiveMaxBytes: 128, seekAllowanceBytes: 100 }).extract(source),
+    { ...cap, phase: 'extraction', mediaLimitBytes: 128 });
+  assert.equal(await fixture({ adaptiveMaxBytes: 160, extraRead: true, seekAllowanceBytes: 16 }).extract(source), sample);
   await assert.rejects(fixture({ adaptiveMaxBytes: 160, extraRead: true, swallowLimit: true }).extract(source), cap);
   const noEnglish = fixture({ adaptiveMaxBytes: 160, language: 'jpn' });
   await assert.rejects(noEnglish.extract(source), { code: 'embedded_no_english' });
   assert.equal(noEnglish.conversions(), 0);
   const oversizedProbe = fixture({ adaptiveMaxBytes: 160, probeOffset: 0 });
-  await assert.rejects(oversizedProbe.extract(source), cap);
+  await assert.rejects(oversizedProbe.extract(source), { ...cap, phase: 'probe', mediaLimitBytes: 64 });
   assert.equal(oversizedProbe.conversions(), 0);
 });

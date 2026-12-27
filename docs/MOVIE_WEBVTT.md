@@ -78,7 +78,9 @@ The API runs one extraction at a time and caches successful WebVTT in memory.
 Extraction is limited to 90 seconds, 64 requests, 8 MiB of subtitle output and
 1 GiB of media reads before an English text track is confirmed by default.
 After the probe confirms such a track, the same extraction can read up to the
-validated file size plus bytes already spent probing, capped at 2 GiB by default.
+validated file size plus probe reads and up to 64 MiB of demuxer reread
+headroom, capped at 2 GiB by default. FFmpeg reuses the container metadata to
+avoid a second stream-info scan during conversion.
 This works for any eligible source without a per-title override. Set
 `MOVIE_EMBEDDED_ADAPTIVE_MAX_MIB` to 0 to disable the automatic increase, or
 64 to 8192 to configure the adaptive ceiling. Explicit normal or exact-source
@@ -108,7 +110,9 @@ request failures are retried once before falling back.
 
 When extraction returns `embedded_limit`, `subtitleEmbeddedLimit` names the
 specific cap: `media_bytes`, `media_requests`, `probe_output`, or
-`webvtt_output`. We do not publish incomplete WebVTT on a limit. For a large
+`webvtt_output`. Relay limits also report `subtitleEmbeddedPhase` (`probe` or
+`extraction`); a media byte limit reports the actual cap that was hit as
+`subtitleEmbeddedEffectiveMediaLimitBytes`. We do not publish incomplete WebVTT on a limit. For a large
 interleaved file that exceeds the media budget, use a trusted local copy to
 extract and register a complete sidecar instead of increasing production
 request budgets. A still-valid, device-bound subtitle lookup ticket can pick up

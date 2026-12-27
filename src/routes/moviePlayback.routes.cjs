@@ -87,6 +87,9 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
         subtitleEmbeddedAdaptiveMaxBytes: adaptiveMaxBytes } : {}),
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
       ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
+      ...(lookup.embeddedPhase ? { subtitleEmbeddedPhase: lookup.embeddedPhase } : {}),
+      ...(lookup.embeddedEffectiveMediaLimitBytes
+        ? { subtitleEmbeddedEffectiveMediaLimitBytes: lookup.embeddedEffectiveMediaLimitBytes } : {}),
       ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),
       ...(lookup.releaseFailure ? { subtitleReleaseFailure: lookup.releaseFailure } : {}),
       ...(lookup.fingerprintRange ? { subtitleFingerprintRange: lookup.fingerprintRange } : {}) });

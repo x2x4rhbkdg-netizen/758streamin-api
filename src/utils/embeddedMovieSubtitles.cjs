@@ -110,7 +110,7 @@ async function openWithRetry(open, url, range, signal) {
 
 function createEmbeddedExtractor({
   ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', maxBytes = 1024 ** 3, timeoutMs = 90_000,
-  open = openMedia, run = collect, mediaBudget = () => maxBytes, adaptiveMaxBytes = 0,
+  open = openMedia, run = collect, mediaBudget = () => maxBytes, adaptiveMaxBytes = 0, seekAllowanceBytes = 64 * MIB,
 } = {}) {
   return async function extract(url, { sourceKey } = {}) {
     let mediaLimit = mediaBudget(sourceKey);
@@ -194,17 +194,20 @@ function createEmbeddedExtractor({
       if (upstreamFailure) throw extractionError(upstreamFailure);
       if (!track) throw extractionError('embedded_no_english');
       if (fileSize !== undefined) {
-        // Allow one file pass plus probe reads, without lowering an explicit source budget.
-        mediaLimit = Math.max(mediaLimit, Math.min(adaptiveMaxBytes, fileSize + bytes));
+        // Include bounded rereads for demuxer seeks without exceeding the configured ceiling.
+        mediaLimit = Math.max(mediaLimit, Math.min(adaptiveMaxBytes, fileSize + bytes + seekAllowanceBytes));
       }
       phase = 'embedded_conversion_failed';
-      const vtt = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', ...input, '-i', local,
+      const vtt = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', '-nofind_stream_info', ...input, '-i', local,
         '-map', `0:${track.index}`, '-c:s', 'webvtt', '-f', 'webvtt', 'pipe:1'], signal, MAX_EMBEDDED_VTT_BYTES, 'webvtt_output');
       if (limit) throw limitError(limit);
       if (upstreamFailure) throw extractionError(upstreamFailure);
       return vtt;
     } catch (error) {
-      if (limit) throw limitError(limit);
+      if (limit) throw Object.assign(limitError(limit), {
+        phase: phase === 'embedded_conversion_failed' ? 'extraction' : 'probe',
+        ...(limit === 'media_bytes' ? { mediaLimitBytes: mediaLimit } : {}),
+      });
       if (signal.aborted) throw extractionError('embedded_timeout');
       if (upstreamFailure) throw extractionError(upstreamFailure);
       if (['embedded_limit', 'embedded_dependency_unavailable', 'embedded_no_english'].includes(error.code)) throw error;

@@ -212,7 +212,14 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         ? error.code : 'embedded_unavailable';
       const embeddedLimit = status === 'embedded_limit' &&
         ['media_bytes', 'media_requests', 'probe_output', 'webvtt_output'].includes(error?.limit) ? error.limit : undefined;
-      rememberEmbedded(key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000);
+      const details = {};
+      if (embeddedLimit) details.embeddedLimit = embeddedLimit;
+      if (embeddedLimit && ['probe', 'extraction'].includes(error?.phase)) details.embeddedPhase = error.phase;
+      if (embeddedLimit === 'media_bytes' && Number.isSafeInteger(error?.mediaLimitBytes) &&
+          error.mediaLimitBytes > 0 && error.mediaLimitBytes <= 8192 * 1024 ** 2) {
+        details.embeddedEffectiveMediaLimitBytes = error.mediaLimitBytes;
+      }
+      rememberEmbedded(key, { ...result(status), ...details }, 5 * 60_000);
     })
       .finally(() => embeddedJobs.delete(key));
     embeddedJobs.set(key, job);
@@ -299,7 +306,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       const durableReleaseKey = embeddedSourceKey && releaseKey && createHash('sha256')
         .update(JSON.stringify([embeddedSourceKey, releaseKey])).digest('hex');
       const key = releaseKey ? `${sourceKey}:${releaseKey}` : sourceKey;
-      let embeddedStatus, embeddedLimit;
+      let embeddedStatus, embeddedLimit, embeddedPhase, embeddedEffectiveMediaLimitBytes;
       if (extractEmbedded || (webVttCache && embeddedSourceKey)) {
         const embedded = await embeddedResult(embeddedSourceKey ? `${sourceKey}:${embeddedSourceKey}` : sourceKey, url, embeddedSourceKey);
         const matched = embedded.status === 'embedded_matched';
@@ -310,8 +317,14 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
             (pollEmbedded && embedded.status === 'embedded_pending')) return embedded;
         embeddedStatus = matched ? 'embedded_limit' : embedded.status;
         embeddedLimit = matched ? 'webvtt_output' : embedded.embeddedLimit;
+        embeddedPhase = embedded.embeddedPhase;
+        embeddedEffectiveMediaLimitBytes = embedded.embeddedEffectiveMediaLimitBytes;
       }
-      const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus, ...(embeddedLimit ? { embeddedLimit } : {}) } : outcome;
+      const annotate = outcome => embeddedStatus ? {
+        ...outcome, embeddedStatus, ...(embeddedLimit ? { embeddedLimit } : {}),
+        ...(embeddedPhase ? { embeddedPhase } : {}),
+        ...(embeddedEffectiveMediaLimitBytes ? { embeddedEffectiveMediaLimitBytes } : {}),
+      } : outcome;
       const hit = cacheHit(cached, key);
       if (hit) return annotate(hit);
       if (inFlight.has(key)) return annotate(await inFlight.get(key));
