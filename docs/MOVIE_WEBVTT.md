@@ -75,8 +75,10 @@ track), and falls back to OpenSubtitles when extraction fails or finds no
 matching track. Image subtitles and HLS/DASH are not extracted.
 
 The API runs one extraction at a time and caches successful WebVTT in memory.
-Extraction is limited to 90 seconds, 64 requests, 256 KiB of subtitle output and
-1 GiB of media reads by default. `MOVIE_EMBEDDED_SUBTITLES_MAX_MIB` can be set from
+Extraction is limited to 90 seconds, 64 requests, 1 MiB of subtitle output and
+1 GiB of media reads by default. WebVTT tracks above 256 KiB are returned only
+to clients that send `largeEmbeddedVtt: true`; other clients retain the
+OpenSubtitles fallback. `MOVIE_EMBEDDED_SUBTITLES_MAX_MIB` can be set from
 64 to 8192. Large interleaved files may hit a limit before the full track can be
 extracted; partial results are not published. The media tools never receive the
 upstream URL. A loopback relay validates and limits reads separately from the

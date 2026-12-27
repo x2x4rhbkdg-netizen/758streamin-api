@@ -68,6 +68,7 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
     }
     const lookup = await automaticSubtitles.find(record.url, {
       pollEmbedded: req.body?.pollEmbedded === true, episodeRelease: record.episodeRelease,
+      largeEmbeddedVtt: req.body?.largeEmbeddedVtt === true,
     });
     return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),

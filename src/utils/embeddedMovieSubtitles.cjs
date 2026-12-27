@@ -8,7 +8,7 @@ const { pipeline } = require('node:stream/promises');
 const { createPinnedLookup } = require('./pinnedLookup.cjs');
 const { publicAddress } = require('./scraperHttp.cjs');
 
-const MAX_VTT = 256 * 1024;
+const MAX_EMBEDDED_VTT_BYTES = 1024 * 1024;
 const TEXT = new Set(['subrip', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 const RETRY_STATUS = new Set([408, 502, 503, 504]);
@@ -172,7 +172,7 @@ function createEmbeddedExtractor({
       if (!track) throw extractionError('embedded_no_english');
       phase = 'embedded_conversion_failed';
       const vtt = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', ...input, '-i', local,
-        '-map', `0:${track.index}`, '-c:s', 'webvtt', '-f', 'webvtt', 'pipe:1'], signal, MAX_VTT, 'webvtt_output');
+        '-map', `0:${track.index}`, '-c:s', 'webvtt', '-f', 'webvtt', 'pipe:1'], signal, MAX_EMBEDDED_VTT_BYTES, 'webvtt_output');
       if (upstreamFailure) throw extractionError(upstreamFailure);
       return vtt;
     } catch (error) {
@@ -190,4 +190,4 @@ function createEmbeddedExtractor({
   };
 }
 
-module.exports = { createEmbeddedExtractor, englishTextTrack };
+module.exports = { createEmbeddedExtractor, englishTextTrack, MAX_EMBEDDED_VTT_BYTES };

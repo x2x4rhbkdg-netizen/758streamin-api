@@ -107,3 +107,35 @@ test('extracts real Matroska captions through the range relay and enforces its b
   await assert.rejects(createEmbeddedExtractor({ open, maxBytes: 32 })(url), { code: 'embedded_limit', limit: 'media_bytes' });
   assert.equal(await createEmbeddedExtractor({ open })('https://example.com/feed.m3u8'), null);
 });
+
+test('can deliver a large complete embedded WebVTT while older clients retain provider fallback', async () => {
+  const vtt = sample + ('\n00:00:02.000 --> 00:00:03.000\nLong caption fixture\n').repeat(6000);
+  assert.ok(Buffer.byteLength(vtt) > 256 * 1024);
+  const svc = createAutomaticSubtitles({ extractEmbedded: async () => vtt, apiKey: 'fixture',
+    async read(_url, request) {
+      if (request.range) return { headers: { 'content-range': request.range.replace('=', ' ') + '/131072' }, buffer: Buffer.alloc(65536) };
+      return { buffer: Buffer.from('{"data":[]}') };
+    },
+  });
+  const url = 'https://example.com/embed.mkv', mode = { pollEmbedded: true, largeEmbeddedVtt: true };
+  assert.equal((await svc.find(url, mode)).status, 'embedded_pending');
+  await tick();
+  const supported = await svc.find(url, mode);
+  assert.equal(supported.status, 'embedded_matched');
+  assert.equal(supported.subtitleTracks[0].vtt, vtt);
+  const legacy = await svc.find(url, { pollEmbedded: true });
+  assert.equal(legacy.status, 'no_exact_english_match');
+  assert.equal(legacy.embeddedLimit, 'webvtt_output');
+  assert.equal(legacy.subtitleTracks.length, 0);
+});
+
+test('does not publish embedded subtitle output over 1 MiB', async () => {
+  const svc = createAutomaticSubtitles({ extractEmbedded: async () => sample + 'x'.repeat(1024 * 1024) });
+  const url = 'https://example.com/over-limit.mkv', mode = { pollEmbedded: true, largeEmbeddedVtt: true };
+  assert.equal((await svc.find(url, mode)).status, 'embedded_pending');
+  await tick();
+  const outcome = await svc.find(url, mode);
+  assert.equal(outcome.embeddedStatus, 'embedded_limit');
+  assert.equal(outcome.embeddedLimit, 'webvtt_output');
+  assert.equal(outcome.subtitleTracks.length, 0);
+});

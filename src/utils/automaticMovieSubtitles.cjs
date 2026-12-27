@@ -4,6 +4,7 @@ const https = require('node:https');
 const { publicAddress } = require('./scraperHttp.cjs');
 const { createPinnedLookup } = require('./pinnedLookup.cjs');
 const { englishSingleFile, findEpisodeRelease } = require('./openSubtitlesEpisodeRelease.cjs');
+const { MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
 
 const SAMPLE = 64 * 1024;
 const MAX_TEXT = 256 * 1024;
@@ -124,9 +125,9 @@ async function fingerprint(url, signal, read, attemptMs, onRange) {
   return movieHash(size, first.buffer, last.buffer);
 }
 
-function toWebVtt(value) {
+function toWebVtt(value, maxBytes = MAX_TEXT) {
   const input = value.replace(/^\uFEFF/, '').replace(/\r\n?/g, '\n').trim();
-  if (Buffer.byteLength(input) > MAX_TEXT || /\u0000/.test(input)) return null;
+  if (Buffer.byteLength(input) > maxBytes || /\u0000/.test(input)) return null;
   if (/^WEBVTT(?:[ \t]|\n)/.test(input)) {
     return /(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}[ \t]+-->[ \t]+(?:\d{2,}:)?\d{2}:\d{2}\.\d{3}/.test(input) ? input + '\n' : null;
   }
@@ -152,8 +153,8 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
     for (const [key, item] of map) if (item.expires <= now()) map.delete(key);
     while (map.size >= max) map.delete(map.keys().next().value);
   };
-  const remember = (map, key, value, ttl) => {
-    prune(map, 64);
+  const remember = (map, key, value, ttl, maxEntries = 64) => {
+    prune(map, maxEntries);
     map.set(key, { value, expires: now() + ttl });
   };
   const cacheHit = (map, key) => {
@@ -165,11 +166,13 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
     if (hit) return hit;
     if (embeddedJobs.has(key) || embeddedJobs.size >= 1) return result('embedded_pending');
     const job = Promise.resolve().then(() => extractEmbedded(url)).then(value => {
-      const vtt = typeof value === 'string' && toWebVtt(value);
-      const outcome = vtt && Buffer.byteLength(vtt) <= MAX_TEXT
-        ? result('embedded_matched', [{ language: 'en', label: 'English (Embedded)', vtt }])
-        : result('embedded_unavailable');
-      remember(embeddedCache, key, outcome, vtt ? 6 * 60 * 60_000 : 5 * 60_000);
+      const oversized = typeof value === 'string' && Buffer.byteLength(value) > MAX_EMBEDDED_VTT_BYTES;
+      const vtt = typeof value === 'string' && !oversized && toWebVtt(value, MAX_EMBEDDED_VTT_BYTES);
+      const outcome = oversized || (vtt && Buffer.byteLength(vtt) > MAX_EMBEDDED_VTT_BYTES)
+        ? { ...result('embedded_limit'), embeddedLimit: 'webvtt_output' }
+        : vtt ? result('embedded_matched', [{ language: 'en', label: 'English (Embedded)', vtt }])
+          : result('embedded_unavailable');
+      remember(embeddedCache, key, outcome, outcome.subtitleTracks.length ? 6 * 60 * 60_000 : 5 * 60_000, 16);
     }).catch(error => {
       const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english', 'embedded_dependency_unavailable',
         'embedded_loopback_failed', 'embedded_probe_failed', 'embedded_conversion_failed', 'embedded_range_rejected',
@@ -178,7 +181,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         ? error.code : 'embedded_unavailable';
       const embeddedLimit = status === 'embedded_limit' &&
         ['media_bytes', 'media_requests', 'probe_output', 'webvtt_output'].includes(error?.limit) ? error.limit : undefined;
-      remember(embeddedCache, key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000);
+      remember(embeddedCache, key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000, 16);
     })
       .finally(() => embeddedJobs.delete(key));
     embeddedJobs.set(key, job);
@@ -260,16 +263,18 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
       return record && record.expires > now() && record.device === String(device) ? record : null;
     },
-    async find(url, { pollEmbedded = false, episodeRelease } = {}) {
+    async find(url, { pollEmbedded = false, episodeRelease, largeEmbeddedVtt = false } = {}) {
       const sourceKey = createHash('sha256').update(url).digest('hex');
       const releaseKey = episodeRelease ? JSON.stringify(episodeRelease) : '';
       const key = releaseKey ? `${sourceKey}:${releaseKey}` : sourceKey;
       let embeddedStatus, embeddedLimit;
       if (extractEmbedded) {
         const embedded = embeddedResult(sourceKey, url);
-        if (embedded.status === 'embedded_matched' || (pollEmbedded && embedded.status === 'embedded_pending')) return embedded;
-        embeddedStatus = embedded.status;
-        embeddedLimit = embedded.embeddedLimit;
+        const matched = embedded.status === 'embedded_matched';
+        if (matched && (largeEmbeddedVtt || Buffer.byteLength(embedded.subtitleTracks[0].vtt) <= MAX_TEXT) ||
+            pollEmbedded && embedded.status === 'embedded_pending') return embedded;
+        embeddedStatus = matched ? 'embedded_limit' : embedded.status;
+        embeddedLimit = matched ? 'webvtt_output' : embedded.embeddedLimit;
       }
       const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus, ...(embeddedLimit ? { embeddedLimit } : {}) } : outcome;
       if (!apiKey) return annotate(result('embedded_unavailable'));
