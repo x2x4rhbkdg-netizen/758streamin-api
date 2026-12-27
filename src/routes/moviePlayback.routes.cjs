@@ -8,19 +8,21 @@ const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
 const { readMovieSubtitles, subtitleSourceKey } = require('../utils/movieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
-const { createEmbeddedExtractor, embeddedMediaBudget, MAX_EMBEDDED_VTT_BYTES } = require('../utils/embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, embeddedMediaBudget, embeddedAdaptiveMediaCeiling, MAX_EMBEDDED_VTT_BYTES } = require('../utils/embeddedMovieSubtitles.cjs');
 const { episodeReleaseFromSource } = require('../utils/openSubtitlesEpisodeRelease.cjs');
 const { createMovieWebVttCache } = require('../utils/movieWebVttCache.cjs');
 const cacheDir = process.env.MOVIE_WEBVTT_CACHE_DIR ||
   (process.env.MOVIE_WEBVTT_DIR && path.join(process.env.MOVIE_WEBVTT_DIR, '.automatic-v1'));
 const mediaBudget = embeddedMediaBudget(Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024),
   process.env.MOVIE_EMBEDDED_SOURCE_LIMITS);
+const adaptiveMaxBytes = embeddedAdaptiveMediaCeiling(Number(process.env.MOVIE_EMBEDDED_ADAPTIVE_MAX_MIB ?? 2048));
 const automaticSubtitles = createAutomaticSubtitles({
   webVttCache: createMovieWebVttCache(cacheDir),
   extractEmbedded: process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? createEmbeddedExtractor({
     ffmpeg: process.env.MOVIE_EMBEDDED_FFMPEG || undefined,
     ffprobe: process.env.MOVIE_EMBEDDED_FFPROBE || undefined,
     mediaBudget,
+    adaptiveMaxBytes,
   }) : undefined,
   apiKey: process.env.OPENSUBTITLES_API_KEY,
   agent: process.env.OPENSUBTITLES_USER_AGENT,
@@ -81,7 +83,8 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
     return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
       ...(lookup.diskCacheHit ? { subtitleCacheHit: true } : {}),
       ...(process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? { subtitleEmbeddedOutputLimitBytes: MAX_EMBEDDED_VTT_BYTES,
-        subtitleEmbeddedMediaLimitBytes: mediaBudget(record.embeddedSourceKey) } : {}),
+        subtitleEmbeddedMediaLimitBytes: mediaBudget(record.embeddedSourceKey),
+        subtitleEmbeddedAdaptiveMaxBytes: adaptiveMaxBytes } : {}),
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
       ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
       ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),

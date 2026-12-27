@@ -10,6 +10,11 @@ const { publicAddress } = require('./scraperHttp.cjs');
 
 const MAX_EMBEDDED_VTT_BYTES = 8 * 1024 * 1024;
 const MIB = 1024 * 1024;
+function embeddedAdaptiveMediaCeiling(configured) {
+  if (configured === 0) return 0;
+  return (Number.isSafeInteger(configured) && configured >= 64 && configured <= 8192 ? configured : 2048) * MIB;
+}
+
 const exactSourceKey = /^[a-f0-9]{64}$/;
 
 function embeddedMediaBudget(defaultMiB, configured) {
@@ -105,10 +110,10 @@ async function openWithRetry(open, url, range, signal) {
 
 function createEmbeddedExtractor({
   ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', maxBytes = 1024 ** 3, timeoutMs = 90_000,
-  open = openMedia, run = collect, mediaBudget = () => maxBytes,
+  open = openMedia, run = collect, mediaBudget = () => maxBytes, adaptiveMaxBytes = 0,
 } = {}) {
   return async function extract(url, { sourceKey } = {}) {
-    const mediaLimit = mediaBudget(sourceKey);
+    let mediaLimit = mediaBudget(sourceKey);
     const source = new URL(url);
     if (source.protocol !== 'https:' || source.username || source.password || source.port ||
         /\.(?:m3u8|mpd)(?:$|\/)/i.test(source.pathname)) return null;
@@ -184,12 +189,18 @@ function createEmbeddedExtractor({
       const input = ['-protocol_whitelist', 'http,tcp', '-format_whitelist', 'matroska,webm,mov,mp4,m4a,3gp,3g2,mj2'];
       phase = 'embedded_probe_failed';
       const info = await run(ffprobe, ['-v', 'error', ...input, '-select_streams', 's', '-show_streams', '-of', 'json', local], signal, 512 * 1024, 'probe_output');
+      if (limit) throw limitError(limit);
       const track = englishTextTrack(JSON.parse(info).streams);
       if (upstreamFailure) throw extractionError(upstreamFailure);
       if (!track) throw extractionError('embedded_no_english');
+      if (fileSize !== undefined) {
+        // Allow one file pass plus probe reads, without lowering an explicit source budget.
+        mediaLimit = Math.max(mediaLimit, Math.min(adaptiveMaxBytes, fileSize + bytes));
+      }
       phase = 'embedded_conversion_failed';
       const vtt = await run(ffmpeg, ['-nostdin', '-v', 'error', '-xerror', ...input, '-i', local,
         '-map', `0:${track.index}`, '-c:s', 'webvtt', '-f', 'webvtt', 'pipe:1'], signal, MAX_EMBEDDED_VTT_BYTES, 'webvtt_output');
+      if (limit) throw limitError(limit);
       if (upstreamFailure) throw extractionError(upstreamFailure);
       return vtt;
     } catch (error) {
@@ -207,4 +218,4 @@ function createEmbeddedExtractor({
   };
 }
 
-module.exports = { createEmbeddedExtractor, embeddedMediaBudget, englishTextTrack, MAX_EMBEDDED_VTT_BYTES };
+module.exports = { createEmbeddedExtractor, embeddedMediaBudget, embeddedAdaptiveMediaCeiling, englishTextTrack, MAX_EMBEDDED_VTT_BYTES };

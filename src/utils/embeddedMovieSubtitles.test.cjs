@@ -3,10 +3,11 @@ const { spawnSync } = require('node:child_process');
 const fs = require('node:fs/promises');
 const os = require('node:os');
 const path = require('node:path');
+const http = require('node:http');
 const { Readable } = require('node:stream');
 const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
-const { createEmbeddedExtractor, embeddedMediaBudget, englishTextTrack, MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, embeddedMediaBudget, embeddedAdaptiveMediaCeiling, englishTextTrack, MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('./automaticMovieSubtitles.cjs');
 
 const sample = 'WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nCaption fixture\n';
@@ -165,4 +166,60 @@ test('a media budget override applies only to the allowlisted source and remains
   assert.equal(limits(over), 1024 * mib);
   assert.equal(limits(undefined), 1024 * mib);
   assert.equal(embeddedMediaBudget(1024, 'bad value')(selected), 1024 * mib);
+});
+
+test('adaptive media ceiling defaults to 2 GiB and can be disabled or configured', () => {
+  const mib = 1024 * 1024;
+  assert.equal(embeddedAdaptiveMediaCeiling(undefined), 2048 * mib);
+  assert.equal(embeddedAdaptiveMediaCeiling(0), 0);
+  assert.equal(embeddedAdaptiveMediaCeiling(3072), 3072 * mib);
+  assert.equal(embeddedAdaptiveMediaCeiling(8193), 2048 * mib);
+});
+
+test('validated source size raises the budget only after a successful English probe', async () => {
+  const source = 'https://example.com/arbitrary.mkv';
+  const size = 120;
+  const read = (local, start) => new Promise((resolve, reject) => {
+    const req = http.get(local, { headers: { Range: `bytes=${start}-` } }, async res => {
+      try { for await (const chunk of res) { /* Drain the relay to emulate FFmpeg. */ } resolve(); }
+      catch (error) { reject(error); }
+    });
+    req.on('error', reject);
+  });
+  const open = async (_url, range) => {
+    const start = Number(/^bytes=(\d+)-$/.exec(range)[1]);
+    return Object.assign(Readable.from([Buffer.alloc(size - start)]), { statusCode: 206, headers: {
+      'content-range': `bytes ${start}-${size - 1}/${size}`, 'content-length': String(size - start),
+    } });
+  };
+  const fixture = ({ adaptiveMaxBytes, language = 'eng', extraRead = false, swallowLimit = false, probeOffset = 104 }) => {
+    let conversions = 0;
+    return { conversions: () => conversions, extract: createEmbeddedExtractor({
+      maxBytes: 64, adaptiveMaxBytes, open, async run(binary, args) {
+        if (binary === 'ffprobe') {
+          await read(args.at(-1), probeOffset);
+          return JSON.stringify({ streams: [{ index: 27, codec_name: 'subrip', tags: { language } }] });
+        }
+        conversions++;
+        const local = args[args.indexOf('-i') + 1];
+        try {
+          await read(local, 0);
+          if (extraRead) await read(local, 104);
+        } catch (error) { if (!swallowLimit) throw error; }
+        return sample;
+      },
+    }) };
+  };
+  const adaptive = fixture({ adaptiveMaxBytes: 160 });
+  assert.equal(await adaptive.extract(source), sample);
+  const cap = { code: 'embedded_limit', limit: 'media_bytes' };
+  await assert.rejects(fixture({ adaptiveMaxBytes: 0 }).extract(source), cap);
+  await assert.rejects(fixture({ adaptiveMaxBytes: 128 }).extract(source), cap);
+  await assert.rejects(fixture({ adaptiveMaxBytes: 160, extraRead: true, swallowLimit: true }).extract(source), cap);
+  const noEnglish = fixture({ adaptiveMaxBytes: 160, language: 'jpn' });
+  await assert.rejects(noEnglish.extract(source), { code: 'embedded_no_english' });
+  assert.equal(noEnglish.conversions(), 0);
+  const oversizedProbe = fixture({ adaptiveMaxBytes: 160, probeOffset: 0 });
+  await assert.rejects(oversizedProbe.extract(source), cap);
+  assert.equal(oversizedProbe.conversions(), 0);
 });

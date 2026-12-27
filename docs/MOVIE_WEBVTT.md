@@ -76,7 +76,15 @@ matching track. Image subtitles and HLS/DASH are not extracted.
 
 The API runs one extraction at a time and caches successful WebVTT in memory.
 Extraction is limited to 90 seconds, 64 requests, 8 MiB of subtitle output and
-1 GiB of media reads by default. WebVTT tracks above 256 KiB are returned only
+1 GiB of media reads before an English text track is confirmed by default.
+After the probe confirms such a track, the same extraction can read up to the
+validated file size plus bytes already spent probing, capped at 2 GiB by default.
+This works for any eligible source without a per-title override. Set
+`MOVIE_EMBEDDED_ADAPTIVE_MAX_MIB` to 0 to disable the automatic increase, or
+64 to 8192 to configure the adaptive ceiling. Explicit normal or exact-source
+budgets are not reduced by this ceiling. The authenticated response reports
+`subtitleEmbeddedAdaptiveMaxBytes` alongside the starting
+`subtitleEmbeddedMediaLimitBytes`. WebVTT tracks above 256 KiB are returned only
 to clients that negotiate a larger `maxEmbeddedVttBytes`. Clients that send
 only `largeEmbeddedVtt: true` remain limited to 1 MiB. Other clients retain the
 256 KiB limit and OpenSubtitles fallback. The authenticated response reports
@@ -135,7 +143,7 @@ can set `MOVIE_EMBEDDED_SOURCE_LIMITS` to a JSON object mapping exact
 Only those registered keys can exceed the default, up to 2048 MiB per override.
 The key comes from the signed title/episode and resolved file on the server,
 not the subtitle request. Extraction concurrency and time limits are unchanged.
-An authenticated lookup reports the effective `subtitleEmbeddedMediaLimitBytes`.
+An authenticated lookup reports the starting `subtitleEmbeddedMediaLimitBytes`.
 
 ### Persistent automatic WebVTT cache
 
