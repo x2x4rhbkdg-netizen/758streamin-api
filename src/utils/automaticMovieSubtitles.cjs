@@ -17,6 +17,9 @@ const PROVIDER_MS = 7_000;
 const API = 'https://api.opensubtitles.com/api/v1';
 const redirectCodes = new Set([301, 302, 303, 307, 308]);
 const result = (status, subtitleTracks = []) => ({ status, subtitleTracks });
+const labelFor = status => status === 'embedded_matched' ? 'English (Embedded)' :
+  status === 'release_matched' ? 'English (OpenSubtitles release match)' : 'English (OpenSubtitles)';
+const englishTrack = (status, vtt) => ({ language: 'en', label: labelFor(status), vtt });
 const providerError = (code, httpStatus) => Object.assign(new Error(code), { code, httpStatus });
 
 function allowSearchRedirect(from, to) {
@@ -148,7 +151,7 @@ function toWebVtt(value, maxBytes = MAX_TEXT) {
 
 const openSubtitlesHost = host => host === 'opensubtitles.com' || host.endsWith('.opensubtitles.com');
 
-function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS, extractEmbedded } = {}) {
+function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = readHttps, now = Date.now, sampleAttemptMs = SAMPLE_ATTEMPT_MS, extractEmbedded, webVttCache } = {}) {
   const tickets = new Map(), cached = new Map(), providerCache = new Map(), inFlight = new Map(), providerJobs = new Map();
   const embeddedCache = new Map(), embeddedJobs = new Map();
   let providerCooldown = 0;
@@ -174,17 +177,32 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       embeddedCache.delete(first);
     }
   }
-  function embeddedResult(key, url) {
+  async function diskResult(key, status) {
+    const vtt = key && webVttCache && await webVttCache.read(key, status);
+    if (!vtt) return null;
+    return { ...result(status, [englishTrack(status, vtt)]), diskCacheHit: true,
+      ...(status === 'release_matched' ? { releaseStatus: status } : {}) };
+  }
+  async function embeddedResult(key, url, sourceKey) {
     const hit = cacheHit(embeddedCache, key);
     if (hit) return hit;
+    const stored = await diskResult(sourceKey, 'embedded_matched');
+    if (stored) {
+      rememberEmbedded(key, stored, 6 * 60 * 60_000);
+      return stored;
+    }
+    if (!extractEmbedded) return result('embedded_unavailable');
     if (embeddedJobs.has(key) || embeddedJobs.size >= 1) return result('embedded_pending');
-    const job = Promise.resolve().then(() => extractEmbedded(url)).then(value => {
+    const job = Promise.resolve().then(() => extractEmbedded(url, { sourceKey })).then(async value => {
       const oversized = typeof value === 'string' && Buffer.byteLength(value) > MAX_EMBEDDED_VTT_BYTES;
       const vtt = typeof value === 'string' && !oversized && toWebVtt(value, MAX_EMBEDDED_VTT_BYTES);
       const outcome = oversized || (vtt && Buffer.byteLength(vtt) > MAX_EMBEDDED_VTT_BYTES)
         ? { ...result('embedded_limit'), embeddedLimit: 'webvtt_output' }
-        : vtt ? result('embedded_matched', [{ language: 'en', label: 'English (Embedded)', vtt }])
+        : vtt ? result('embedded_matched', [englishTrack('embedded_matched', vtt)])
           : result('embedded_unavailable');
+      if (outcome.subtitleTracks.length && sourceKey && webVttCache) {
+        await webVttCache.write(sourceKey, outcome.status, vtt);
+      }
       rememberEmbedded(key, outcome, outcome.subtitleTracks.length ? 6 * 60 * 60_000 : 5 * 60_000);
     }).catch(error => {
       const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english', 'embedded_dependency_unavailable',
@@ -231,8 +249,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       stage = 'subtitle_file';
       const file = await read(info.link, { signal, max: MAX_TEXT, allowHost: openSubtitlesHost, redirects: 2 });
       const vtt = toWebVtt(file.buffer.toString('utf8'));
-      const label = matchStatus === 'release_matched' ? 'English (OpenSubtitles release match)' : 'English (OpenSubtitles)';
-      const tracks = vtt && Buffer.byteLength(vtt) <= MAX_TEXT ? [{ language: 'en', label, vtt }] : [];
+      const tracks = vtt && Buffer.byteLength(vtt) <= MAX_TEXT ? [englishTrack(matchStatus, vtt)] : [];
       const outcome = result(tracks.length ? matchStatus : 'unsupported_subtitle_format', tracks);
       remember(providerCache, key, outcome, tracks.length ? 6 * 60 * 60_000 : 10 * 60_000);
       return outcome;
@@ -265,24 +282,26 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
     }, 'matched');
   }
   return {
-    issue(url, device, section, sidecarSource, episodeRelease) {
-      if ((!apiKey && !extractEmbedded && !sidecarSource) || !url || section === 'adult') return null;
+    issue(url, device, section, sidecarSource, episodeRelease, embeddedSourceKey) {
+      if ((!apiKey && !extractEmbedded && !sidecarSource && !(webVttCache && embeddedSourceKey)) || !url || section === 'adult') return null;
       prune(tickets, 512);
       const id = randomBytes(18).toString('base64url');
-      tickets.set(id, { url, device: String(device), section, sidecarSource, episodeRelease, expires: now() + (extractEmbedded ? 240_000 : 120_000) });
+      tickets.set(id, { url, device: String(device), section, sidecarSource, episodeRelease, embeddedSourceKey, expires: now() + (extractEmbedded ? 240_000 : 120_000) });
       return id;
     },
     readTicket(id, device) {
       const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
       return record && record.expires > now() && record.device === String(device) ? record : null;
     },
-    async find(url, { pollEmbedded = false, episodeRelease, largeEmbeddedVtt = false, maxEmbeddedVttBytes } = {}) {
+    async find(url, { pollEmbedded = false, episodeRelease, largeEmbeddedVtt = false, maxEmbeddedVttBytes, embeddedSourceKey } = {}) {
       const sourceKey = createHash('sha256').update(url).digest('hex');
       const releaseKey = episodeRelease ? JSON.stringify(episodeRelease) : '';
+      const durableReleaseKey = embeddedSourceKey && releaseKey && createHash('sha256')
+        .update(JSON.stringify([embeddedSourceKey, releaseKey])).digest('hex');
       const key = releaseKey ? `${sourceKey}:${releaseKey}` : sourceKey;
       let embeddedStatus, embeddedLimit;
-      if (extractEmbedded) {
-        const embedded = embeddedResult(sourceKey, url);
+      if (extractEmbedded || (webVttCache && embeddedSourceKey)) {
+        const embedded = await embeddedResult(embeddedSourceKey ? `${sourceKey}:${embeddedSourceKey}` : sourceKey, url, embeddedSourceKey);
         const matched = embedded.status === 'embedded_matched';
         const clientLimit = Number.isSafeInteger(maxEmbeddedVttBytes) && maxEmbeddedVttBytes >= MAX_TEXT
           ? Math.min(maxEmbeddedVttBytes, MAX_EMBEDDED_VTT_BYTES)
@@ -293,7 +312,6 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         embeddedLimit = matched ? 'webvtt_output' : embedded.embeddedLimit;
       }
       const annotate = outcome => embeddedStatus ? { ...outcome, embeddedStatus, ...(embeddedLimit ? { embeddedLimit } : {}) } : outcome;
-      if (!apiKey) return annotate(result('embedded_unavailable'));
       const hit = cacheHit(cached, key);
       if (hit) return annotate(hit);
       if (inFlight.has(key)) return annotate(await inFlight.get(key));
@@ -301,6 +319,12 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       const fingerprintSignal = AbortSignal.timeout(FINGERPRINT_MS);
       let fingerprintRange;
       const work = (async () => {
+        const stored = await diskResult(embeddedSourceKey, 'matched') || await diskResult(durableReleaseKey, 'release_matched');
+        if (stored) {
+          remember(cached, key, stored, 6 * 60 * 60_000);
+          return stored;
+        }
+        if (!apiKey) return result('embedded_unavailable');
         let hash, timedOut = false;
         try { hash = await fingerprint(url, fingerprintSignal, read, sampleAttemptMs, (range) => { fingerprintRange = range; }); }
         catch (error) { timedOut = ['AbortError', 'TimeoutError'].includes(error.name) || error.code === 'ETIMEDOUT' || error.httpStatus === 408; }
@@ -318,6 +342,10 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
             search => findEpisodeRelease(episodeRelease, search), 'release_matched');
           outcome = { ...(fallback.subtitleTracks.length ? fallback : exact), releaseStatus: fallback.status,
             ...(fallback.failure ? { releaseFailure: fallback.failure } : {}) };
+        }
+        const durableKey = outcome.status === 'release_matched' ? durableReleaseKey : embeddedSourceKey;
+        if (outcome.subtitleTracks.length && durableKey && webVttCache) {
+          await webVttCache.write(durableKey, outcome.status, outcome.subtitleTracks[0].vtt);
         }
         const ttl = outcome.subtitleTracks.length ? 6 * 60 * 60_000 : outcome.status === 'no_exact_english_match' && !outcome.releaseFailure ? 10 * 60_000 : 30_000;
         remember(cached, key, outcome, ttl);

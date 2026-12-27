@@ -6,7 +6,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
-const { createEmbeddedExtractor, englishTextTrack, MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, embeddedMediaBudget, englishTextTrack, MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('./automaticMovieSubtitles.cjs');
 
 const sample = 'WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nCaption fixture\n';
@@ -154,4 +154,15 @@ test('tracks larger than 1 MiB require an explicit larger client budget', async 
   const current = await svc.find(url, { pollEmbedded: true, maxEmbeddedVttBytes: MAX_EMBEDDED_VTT_BYTES });
   assert.equal(current.status, 'embedded_matched');
   assert.equal(current.subtitleTracks[0].vtt, vtt);
+});
+
+test('a media budget override applies only to the allowlisted source and remains bounded', () => {
+  const selected = 'a'.repeat(64), other = 'b'.repeat(64), over = 'c'.repeat(64);
+  const limits = embeddedMediaBudget(1024, JSON.stringify({ [selected]: 1600, [other]: 512, [over]: 4096 }));
+  const mib = 1024 * 1024;
+  assert.equal(limits(selected), 1600 * mib);
+  assert.equal(limits(other), 1024 * mib);
+  assert.equal(limits(over), 1024 * mib);
+  assert.equal(limits(undefined), 1024 * mib);
+  assert.equal(embeddedMediaBudget(1024, 'bad value')(selected), 1024 * mib);
 });

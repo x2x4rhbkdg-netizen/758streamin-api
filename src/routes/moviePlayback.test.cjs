@@ -4,11 +4,12 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const { createSourceCapabilities } = require('../utils/movieSourceSessions.cjs');
 const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
+const { subtitleSourceKey } = require('../utils/movieSubtitles.cjs');
 
-function fixture(settings, automatic, readSidecars) {
+function fixture(settings, automatic, readSidecars, env = {}) {
   let handler, subtitles, resolutions = 0;
   const capabilities = createSourceCapabilities('test-secret');
-  const context = { module: { exports: {} }, URL, process: { env: { JWT_SECRET: 'test-secret', MOVIE_WEBVTT_DIR: readSidecars ? '/fixtures' : undefined } }, require(name) {
+  const context = { module: { exports: {} }, URL, process: { env: { JWT_SECRET: 'test-secret', MOVIE_WEBVTT_DIR: readSidecars ? '/fixtures' : undefined, ...env } }, require(name) {
     if (name === 'express') return { Router: () => ({ post(path, _auth, callback) { if (path === "/movies/resolve") handler = callback; else subtitles = callback; } }) };
     if (name.includes('authJwt')) return { authJwt() {} };
     if (name.includes('movieSettings')) return { readMovieSettings: async () => settings };
@@ -16,7 +17,7 @@ function fixture(settings, automatic, readSidecars) {
       resolutions++; return { provider: 'Premiumize', protectedPlaybackUrl: 'https://cdn.example/anime.mp4' };
     } };
     if (name.includes('movieSourceSessions')) return capabilities;
-    if (readSidecars && name.includes('movieSubtitles')) return { readMovieSubtitles: readSidecars };
+    if (readSidecars && name.includes('movieSubtitles')) return { readMovieSubtitles: readSidecars, subtitleSourceKey };
     if (name.includes('moviePlaybackTickets')) return { createPlaybackTickets };
     if (automatic && name.includes('automaticMovieSubtitles')) return { createAutomaticSubtitles: () => automatic };
     return require(name);
@@ -98,4 +99,35 @@ test('a newly registered English sidecar is delivered using the existing exact-s
   assert.equal(res.resolutions, 1);
   assert.equal(res.body.subtitleLookupStatus, 'sidecar_matched');
   assert.deepEqual(res.body.subtitleTracks.map(t => t.language), ['en']);
+});
+
+test('subtitle media budget is bound to the resolved source, not a client-supplied override key', async () => {
+  const hash = 'a'.repeat(40);
+  const input = { type: 'series', section: 'anime', season_int: 1, episode_int: 18 };
+  const url = 'https://cdn.example/anime.mp4';
+  const key = subtitleSourceKey({ ...input, hash }, url);
+  const unrelated = 'f'.repeat(64);
+  let ticket;
+  const automatic = {
+    issue(resolvedUrl, _device, section, _sidecar, _release, embeddedSourceKey) {
+      assert.equal(embeddedSourceKey, key);
+      ticket = { url: resolvedUrl, section, embeddedSourceKey };
+      return 'fixture';
+    },
+    readTicket(value, device) { return value === 'fixture' && device === 1 ? ticket : null; },
+    async find(resolvedUrl, options) {
+      assert.equal(resolvedUrl, url);
+      assert.equal(options.embeddedSourceKey, key);
+      return { subtitleTracks: [], status: 'embedded_pending' };
+    },
+  };
+  const api = fixture({ enabled: true, anime_enabled: true }, automatic, undefined, {
+    MOVIE_EMBEDDED_SUBTITLES: '1', MOVIE_EMBEDDED_SOURCE_LIMITS: JSON.stringify({ [key]: 1600, [unrelated]: 2000 }),
+  });
+  const source_token = api.capabilities.issueSource(1, hash, input);
+  assert.equal((await api.run({ ...input, hash, source_token })).body.subtitleLookupTicket, 'fixture');
+  const reply = await api.getSubtitle({ ticket: 'fixture', embeddedSourceKey: unrelated, pollEmbedded: true }, 1);
+  assert.equal(reply.code, 200);
+  assert.equal(reply.resolutions, 1);
+  assert.equal(reply.body.subtitleEmbeddedMediaLimitBytes, 1600 * 1024 * 1024);
 });

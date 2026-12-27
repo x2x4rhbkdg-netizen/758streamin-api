@@ -128,3 +128,34 @@ origin and subtitle search endpoint with unchanged filters. The API key is
 never forwarded to a redirected download host. A failed release lookup can
 include `subtitleReleaseFailure` with an allowlisted stage, reason, and optional
 HTTP status; no provider response bodies, URLs, or credentials are exposed.
+
+For an authorized source that exceeds the normal media-read budget, operators
+can set `MOVIE_EMBEDDED_SOURCE_LIMITS` to a JSON object mapping exact
+`subtitleSourceKey` values to MiB, for example `{"<64-hex-source-key>":1600}`.
+Only those registered keys can exceed the default, up to 2048 MiB per override.
+The key comes from the signed title/episode and resolved file on the server,
+not the subtitle request. Extraction concurrency and time limits are unchanged.
+An authenticated lookup reports the effective `subtitleEmbeddedMediaLimitBytes`.
+
+### Persistent automatic WebVTT cache
+
+Set `MOVIE_WEBVTT_CACHE_DIR` to an API-service-writable private directory outside
+versioned release directories. If it is unset but `MOVIE_WEBVTT_DIR` is set, the
+API uses its `.automatic-v1` subdirectory. Without either setting, lookups use
+only the existing in-memory caches.
+
+The same authenticated lookup serves Movies, Series and Anime. Registered
+sidecars retain priority. Automatic lookup tries embedded English first for
+polling clients, then uses the existing OpenSubtitles exact match and strict
+episode-release fallback. Only successful WebVTT is persisted; ambiguous matches
+and extraction failures are not written. Entries are scoped to the selected
+source and resolved file, not just to the title or signed URL. Episode-release
+fallback entries also include the release identity.
+
+Embedded entries are fresh for 30 days and OpenSubtitles entries for seven days.
+The cache evicts older entries on write, retaining at most 64 files and 128 MiB
+per cache directory in a single API process. Use a dedicated directory per API
+instance. Cache storage failures fall back to the ordinary lookup. An
+authenticated response reports `subtitleCacheHit: true` when the track was
+loaded from disk or reused from a disk-sourced in-memory entry. Neither cache
+reads nor writes replace the video URL or change playback position.

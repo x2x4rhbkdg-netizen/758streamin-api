@@ -1,3 +1,4 @@
+const path = require('node:path');
 const { Router } = require('express');
 const { authJwt } = require('../middleware/authJwt.cjs');
 const { readMovieSettings } = require('../utils/movieSettings.cjs');
@@ -5,16 +6,21 @@ const { resolveMovieSource } = require('../utils/movieResolver.cjs');
 const { requireDiscoveredSource } = require('../utils/movieSourceSessions.cjs');
 const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
-const { readMovieSubtitles } = require('../utils/movieSubtitles.cjs');
+const { readMovieSubtitles, subtitleSourceKey } = require('../utils/movieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
-const { createEmbeddedExtractor, MAX_EMBEDDED_VTT_BYTES } = require('../utils/embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, embeddedMediaBudget, MAX_EMBEDDED_VTT_BYTES } = require('../utils/embeddedMovieSubtitles.cjs');
 const { episodeReleaseFromSource } = require('../utils/openSubtitlesEpisodeRelease.cjs');
-const embeddedMiB = Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024);
+const { createMovieWebVttCache } = require('../utils/movieWebVttCache.cjs');
+const cacheDir = process.env.MOVIE_WEBVTT_CACHE_DIR ||
+  (process.env.MOVIE_WEBVTT_DIR && path.join(process.env.MOVIE_WEBVTT_DIR, '.automatic-v1'));
+const mediaBudget = embeddedMediaBudget(Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024),
+  process.env.MOVIE_EMBEDDED_SOURCE_LIMITS);
 const automaticSubtitles = createAutomaticSubtitles({
+  webVttCache: createMovieWebVttCache(cacheDir),
   extractEmbedded: process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? createEmbeddedExtractor({
     ffmpeg: process.env.MOVIE_EMBEDDED_FFMPEG || undefined,
     ffprobe: process.env.MOVIE_EMBEDDED_FFPROBE || undefined,
-    maxBytes: (Number.isSafeInteger(embeddedMiB) && embeddedMiB >= 64 && embeddedMiB <= 8192 ? embeddedMiB : 1024) * 1024 ** 2,
+    mediaBudget,
   }) : undefined,
   apiKey: process.env.OPENSUBTITLES_API_KEY,
   agent: process.env.OPENSUBTITLES_USER_AGENT,
@@ -40,7 +46,8 @@ router.post('/movies/resolve', authJwt, async (req, res) => {
       const sidecarSource = process.env.MOVIE_WEBVTT_DIR ? {
         hash: input.hash, type: input.type, season_int: input.season_int, episode_int: input.episode_int,
       } : undefined;
-      const ticket = automaticSubtitles.issue(mediaUrl, device, input.section, sidecarSource, episodeReleaseFromSource(input, mediaUrl));
+      const ticket = automaticSubtitles.issue(mediaUrl, device, input.section, sidecarSource,
+        episodeReleaseFromSource(input, mediaUrl), subtitleSourceKey(input, mediaUrl));
       if (ticket) captions.subtitleLookupTicket = ticket;
     }
     if (result.protectedPlaybackUrl) {
@@ -69,9 +76,12 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
     const lookup = await automaticSubtitles.find(record.url, {
       pollEmbedded: req.body?.pollEmbedded === true, episodeRelease: record.episodeRelease,
       largeEmbeddedVtt: req.body?.largeEmbeddedVtt === true, maxEmbeddedVttBytes: req.body?.maxEmbeddedVttBytes,
+      embeddedSourceKey: record.embeddedSourceKey,
     });
     return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
-      ...(process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? { subtitleEmbeddedOutputLimitBytes: MAX_EMBEDDED_VTT_BYTES } : {}),
+      ...(lookup.diskCacheHit ? { subtitleCacheHit: true } : {}),
+      ...(process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? { subtitleEmbeddedOutputLimitBytes: MAX_EMBEDDED_VTT_BYTES,
+        subtitleEmbeddedMediaLimitBytes: mediaBudget(record.embeddedSourceKey) } : {}),
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
       ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
       ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),

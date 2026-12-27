@@ -9,6 +9,22 @@ const { createPinnedLookup } = require('./pinnedLookup.cjs');
 const { publicAddress } = require('./scraperHttp.cjs');
 
 const MAX_EMBEDDED_VTT_BYTES = 8 * 1024 * 1024;
+const MIB = 1024 * 1024;
+const exactSourceKey = /^[a-f0-9]{64}$/;
+
+function embeddedMediaBudget(defaultMiB, configured) {
+  const base = Number.isSafeInteger(defaultMiB) && defaultMiB >= 64 && defaultMiB <= 8192 ? defaultMiB : 1024;
+  const limits = new Map();
+  let values;
+  try { if (typeof configured === 'string' && configured.length <= 12000) values = JSON.parse(configured); }
+  catch { /* An invalid optional override must leave the normal budget in place. */ }
+  if (values && typeof values === 'object' && !Array.isArray(values)) {
+    for (const [key, mib] of Object.entries(values).slice(0, 64)) {
+      if (exactSourceKey.test(key) && Number.isSafeInteger(mib) && mib > base && mib <= 2048) limits.set(key, mib);
+    }
+  }
+  return key => (limits.get(key) || base) * MIB;
+}
 const TEXT = new Set(['subrip', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 const RETRY_STATUS = new Set([408, 502, 503, 504]);
@@ -89,9 +105,10 @@ async function openWithRetry(open, url, range, signal) {
 
 function createEmbeddedExtractor({
   ffmpeg = 'ffmpeg', ffprobe = 'ffprobe', maxBytes = 1024 ** 3, timeoutMs = 90_000,
-  open = openMedia, run = collect,
+  open = openMedia, run = collect, mediaBudget = () => maxBytes,
 } = {}) {
-  return async function extract(url) {
+  return async function extract(url, { sourceKey } = {}) {
+    const mediaLimit = mediaBudget(sourceKey);
     const source = new URL(url);
     if (source.protocol !== 'https:' || source.username || source.password || source.port ||
         /\.(?:m3u8|mpd)(?:$|\/)/i.test(source.pathname)) return null;
@@ -142,7 +159,7 @@ function createEmbeddedExtractor({
         res.writeHead(statusCode, headersOut);
         const limiter = new Transform({ transform(chunk, _encoding, next) {
           bytes += chunk.length;
-          if (bytes > maxBytes) {
+          if (bytes > mediaLimit) {
             limit ||= 'media_bytes';
             next(new Error('Caption media budget reached'));
           } else next(null, chunk);
@@ -190,4 +207,4 @@ function createEmbeddedExtractor({
   };
 }
 
-module.exports = { createEmbeddedExtractor, englishTextTrack, MAX_EMBEDDED_VTT_BYTES };
+module.exports = { createEmbeddedExtractor, embeddedMediaBudget, englishTextTrack, MAX_EMBEDDED_VTT_BYTES };
