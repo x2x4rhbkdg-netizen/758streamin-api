@@ -8,6 +8,9 @@ const { MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
 
 const SAMPLE = 64 * 1024;
 const MAX_TEXT = 256 * 1024;
+const LEGACY_LARGE_VTT_BYTES = 1024 * 1024;
+const EMBEDDED_CACHE_ENTRIES = 16;
+const EMBEDDED_CACHE_BYTES = 16 * 1024 * 1024;
 const FINGERPRINT_MS = 14_000;
 const SAMPLE_ATTEMPT_MS = 5_000;
 const PROVIDER_MS = 7_000;
@@ -155,12 +158,22 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
   };
   const remember = (map, key, value, ttl, maxEntries = 64) => {
     prune(map, maxEntries);
-    map.set(key, { value, expires: now() + ttl });
+    map.set(key, { value, expires: now() + ttl, bytes: value.subtitleTracks.reduce((size, t) => size + Buffer.byteLength(t.vtt), 0) });
   };
   const cacheHit = (map, key) => {
     const entry = map.get(key);
     return entry && entry.expires > now() ? entry.value : null;
   };
+  function rememberEmbedded(key, value, ttl) {
+    remember(embeddedCache, key, value, ttl, EMBEDDED_CACHE_ENTRIES);
+    let bytes = 0;
+    for (const entry of embeddedCache.values()) bytes += entry.bytes;
+    while (bytes > EMBEDDED_CACHE_BYTES) {
+      const first = embeddedCache.keys().next().value;
+      bytes -= embeddedCache.get(first).bytes;
+      embeddedCache.delete(first);
+    }
+  }
   function embeddedResult(key, url) {
     const hit = cacheHit(embeddedCache, key);
     if (hit) return hit;
@@ -172,7 +185,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         ? { ...result('embedded_limit'), embeddedLimit: 'webvtt_output' }
         : vtt ? result('embedded_matched', [{ language: 'en', label: 'English (Embedded)', vtt }])
           : result('embedded_unavailable');
-      remember(embeddedCache, key, outcome, outcome.subtitleTracks.length ? 6 * 60 * 60_000 : 5 * 60_000, 16);
+      rememberEmbedded(key, outcome, outcome.subtitleTracks.length ? 6 * 60 * 60_000 : 5 * 60_000);
     }).catch(error => {
       const status = ['embedded_timeout', 'embedded_limit', 'embedded_no_english', 'embedded_dependency_unavailable',
         'embedded_loopback_failed', 'embedded_probe_failed', 'embedded_conversion_failed', 'embedded_range_rejected',
@@ -181,7 +194,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
         ? error.code : 'embedded_unavailable';
       const embeddedLimit = status === 'embedded_limit' &&
         ['media_bytes', 'media_requests', 'probe_output', 'webvtt_output'].includes(error?.limit) ? error.limit : undefined;
-      remember(embeddedCache, key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000, 16);
+      rememberEmbedded(key, { ...result(status), ...(embeddedLimit ? { embeddedLimit } : {}) }, 5 * 60_000);
     })
       .finally(() => embeddedJobs.delete(key));
     embeddedJobs.set(key, job);
@@ -263,7 +276,7 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       const record = /^[a-zA-Z0-9_-]{24}$/.test(id || '') && tickets.get(id);
       return record && record.expires > now() && record.device === String(device) ? record : null;
     },
-    async find(url, { pollEmbedded = false, episodeRelease, largeEmbeddedVtt = false } = {}) {
+    async find(url, { pollEmbedded = false, episodeRelease, largeEmbeddedVtt = false, maxEmbeddedVttBytes } = {}) {
       const sourceKey = createHash('sha256').update(url).digest('hex');
       const releaseKey = episodeRelease ? JSON.stringify(episodeRelease) : '';
       const key = releaseKey ? `${sourceKey}:${releaseKey}` : sourceKey;
@@ -271,8 +284,11 @@ function createAutomaticSubtitles({ apiKey, agent = 'StreamIN v3.4.0', read = re
       if (extractEmbedded) {
         const embedded = embeddedResult(sourceKey, url);
         const matched = embedded.status === 'embedded_matched';
-        if (matched && (largeEmbeddedVtt || Buffer.byteLength(embedded.subtitleTracks[0].vtt) <= MAX_TEXT) ||
-            pollEmbedded && embedded.status === 'embedded_pending') return embedded;
+        const clientLimit = Number.isSafeInteger(maxEmbeddedVttBytes) && maxEmbeddedVttBytes >= MAX_TEXT
+          ? Math.min(maxEmbeddedVttBytes, MAX_EMBEDDED_VTT_BYTES)
+          : largeEmbeddedVtt ? LEGACY_LARGE_VTT_BYTES : MAX_TEXT;
+        if ((matched && Buffer.byteLength(embedded.subtitleTracks[0].vtt) <= clientLimit) ||
+            (pollEmbedded && embedded.status === 'embedded_pending')) return embedded;
         embeddedStatus = matched ? 'embedded_limit' : embedded.status;
         embeddedLimit = matched ? 'webvtt_output' : embedded.embeddedLimit;
       }

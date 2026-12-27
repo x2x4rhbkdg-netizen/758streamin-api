@@ -8,7 +8,7 @@ const { pipeline } = require('node:stream/promises');
 const { createPinnedLookup } = require('./pinnedLookup.cjs');
 const { publicAddress } = require('./scraperHttp.cjs');
 
-const MAX_EMBEDDED_VTT_BYTES = 1024 * 1024;
+const MAX_EMBEDDED_VTT_BYTES = 8 * 1024 * 1024;
 const TEXT = new Set(['subrip', 'ass', 'ssa', 'webvtt', 'mov_text', 'text']);
 const REDIRECT = new Set([301, 302, 303, 307, 308]);
 const RETRY_STATUS = new Set([408, 502, 503, 504]);

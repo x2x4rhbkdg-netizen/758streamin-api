@@ -6,7 +6,7 @@ const path = require('node:path');
 const { Readable } = require('node:stream');
 const { setImmediate: tick } = require('node:timers/promises');
 const test = require('node:test');
-const { createEmbeddedExtractor, englishTextTrack } = require('./embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, englishTextTrack, MAX_EMBEDDED_VTT_BYTES } = require('./embeddedMovieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('./automaticMovieSubtitles.cjs');
 
 const sample = 'WEBVTT\n\n00:00:00.500 --> 00:00:01.500\nCaption fixture\n';
@@ -129,8 +129,8 @@ test('can deliver a large complete embedded WebVTT while older clients retain pr
   assert.equal(legacy.subtitleTracks.length, 0);
 });
 
-test('does not publish embedded subtitle output over 1 MiB', async () => {
-  const svc = createAutomaticSubtitles({ extractEmbedded: async () => sample + 'x'.repeat(1024 * 1024) });
+test('does not publish embedded subtitle output over the extractor ceiling', async () => {
+  const svc = createAutomaticSubtitles({ extractEmbedded: async () => sample + 'x'.repeat(MAX_EMBEDDED_VTT_BYTES) });
   const url = 'https://example.com/over-limit.mkv', mode = { pollEmbedded: true, largeEmbeddedVtt: true };
   assert.equal((await svc.find(url, mode)).status, 'embedded_pending');
   await tick();
@@ -138,4 +138,20 @@ test('does not publish embedded subtitle output over 1 MiB', async () => {
   assert.equal(outcome.embeddedStatus, 'embedded_limit');
   assert.equal(outcome.embeddedLimit, 'webvtt_output');
   assert.equal(outcome.subtitleTracks.length, 0);
+});
+
+test('tracks larger than 1 MiB require an explicit larger client budget', async () => {
+  const vtt = sample + ('\n00:00:02.000 --> 00:00:03.000\nCaption fixture\n').repeat(90000);
+  assert.ok(Buffer.byteLength(vtt) > 3 * 1024 * 1024);
+  assert.ok(Buffer.byteLength(vtt) < MAX_EMBEDDED_VTT_BYTES);
+  const svc = createAutomaticSubtitles({ extractEmbedded: async () => vtt });
+  const url = 'https://example.com/long-embedded.mkv';
+  assert.equal((await svc.find(url, { pollEmbedded: true })).status, 'embedded_pending');
+  await tick();
+  const legacy = await svc.find(url, { pollEmbedded: true, largeEmbeddedVtt: true });
+  assert.equal(legacy.embeddedLimit, 'webvtt_output');
+  assert.equal(legacy.subtitleTracks.length, 0);
+  const current = await svc.find(url, { pollEmbedded: true, maxEmbeddedVttBytes: MAX_EMBEDDED_VTT_BYTES });
+  assert.equal(current.status, 'embedded_matched');
+  assert.equal(current.subtitleTracks[0].vtt, vtt);
 });

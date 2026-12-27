@@ -7,7 +7,7 @@ const { createPlaybackTickets } = require('../utils/moviePlaybackTickets.cjs');
 const { requireCatalogAccess } = require('../utils/animeCatalog.cjs');
 const { readMovieSubtitles } = require('../utils/movieSubtitles.cjs');
 const { createAutomaticSubtitles } = require('../utils/automaticMovieSubtitles.cjs');
-const { createEmbeddedExtractor } = require('../utils/embeddedMovieSubtitles.cjs');
+const { createEmbeddedExtractor, MAX_EMBEDDED_VTT_BYTES } = require('../utils/embeddedMovieSubtitles.cjs');
 const { episodeReleaseFromSource } = require('../utils/openSubtitlesEpisodeRelease.cjs');
 const embeddedMiB = Number(process.env.MOVIE_EMBEDDED_SUBTITLES_MAX_MIB || 1024);
 const automaticSubtitles = createAutomaticSubtitles({
@@ -68,9 +68,10 @@ router.post('/movies/subtitles', authJwt, async (req, res) => {
     }
     const lookup = await automaticSubtitles.find(record.url, {
       pollEmbedded: req.body?.pollEmbedded === true, episodeRelease: record.episodeRelease,
-      largeEmbeddedVtt: req.body?.largeEmbeddedVtt === true,
+      largeEmbeddedVtt: req.body?.largeEmbeddedVtt === true, maxEmbeddedVttBytes: req.body?.maxEmbeddedVttBytes,
     });
     return res.json({ subtitleTracks: lookup.subtitleTracks, subtitleLookupStatus: lookup.status,
+      ...(process.env.MOVIE_EMBEDDED_SUBTITLES === '1' ? { subtitleEmbeddedOutputLimitBytes: MAX_EMBEDDED_VTT_BYTES } : {}),
       ...(lookup.embeddedStatus ? { subtitleEmbeddedStatus: lookup.embeddedStatus } : {}),
       ...(lookup.embeddedLimit ? { subtitleEmbeddedLimit: lookup.embeddedLimit } : {}),
       ...(lookup.releaseStatus ? { subtitleReleaseStatus: lookup.releaseStatus } : {}),
