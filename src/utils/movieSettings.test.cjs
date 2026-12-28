@@ -176,6 +176,7 @@ function fixture({ jamendo = false } = {}) {
       if (name === './jamendoMusicCatalog.cjs') return {
         ...require('./jamendoMusicCatalog.cjs'), jamendoClientId: () => jamendo ? 'test-only-client' : '',
       };
+      if (name === './movieSettingsDefaults.cjs') return require(name);
       throw new Error(`Unexpected dependency: ${name}`);
     },
   });

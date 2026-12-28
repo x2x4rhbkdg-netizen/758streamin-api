@@ -24,6 +24,12 @@ function fixture({ target = {}, children = {}, failure = false } = {}) {
         return [{ insertId: id }];
       }
       if (sql.startsWith('SELECT * FROM device_access')) return [[{ device_id: params[0], activation_mode: 'provider', max_streams: 1, ...children.access }]];
+      if (sql.startsWith('SELECT settings_enc FROM device_movie_settings')) {
+        const settings = children.device_movie_settings;
+        if (settings instanceof Error) throw settings;
+        if (!settings) return [[]];
+        return [[{ settings_enc: typeof settings === 'string' ? settings : Buffer.from(JSON.stringify(settings === true ? { enabled: true } : settings)).toString('base64') }]];
+      }
       if (sql.startsWith('SELECT device_id FROM')) {
         const table = sql.match(/FROM (\w+)/)[1];
         if (children[table] instanceof Error) throw children[table];
@@ -42,7 +48,7 @@ function fixture({ target = {}, children = {}, failure = false } = {}) {
   };
   return { devices, account, jobs, calls, get released() { return released; }, get committed() { return committed; },
     change: (newCode = 'NEW456', admin = { id: 2, role: 'reseller' }) => replaceDeviceCode({ db: { getConnection: async () => connection }, admin, code: 'OLD123', newCode,
-      encrypt: value => Buffer.from(value).toString('base64') }) };
+      encrypt: value => Buffer.from(value).toString('base64'), decrypt: value => Buffer.from(value, 'base64').toString() }) };
 }
 test('codes normalize letters and reject empty, oversized or unsafe values', () => {
   assert.equal(normalizeDeviceCode(' new456 '), 'NEW456');
@@ -113,4 +119,61 @@ test('a failed identity swap rolls back both devices and always releases the con
   assert.equal(f.devices.get(1).device_uuid, 'old-uuid'); assert.equal(f.devices.get(2).device_uuid, 'new-uuid');
   assert.equal(f.committed, false); assert.equal(f.released, true);
   assert.equal(f.jobs.size, 0);
+});
+
+test('conflicts identify the blocking field or record without exposing saved values', async () => {
+  for (const [children, reason] of [
+    [{ access: { activation_mode: 'playlist' } }, /activation_mode/],
+    [{ access: { max_streams: 2 } }, /max_streams/],
+    [{ access: { adult_pin_enc: 'private-pin-value', notes: 'private-note-value' } }, /adult_pin_enc, notes/],
+    [{ device_upstream: true }, /saved service credentials/],
+    [{ analytics_events: true }, /playback or analytics history/],
+    [{ device_movie_settings: true }, /saved service access settings/],
+  ]) {
+    const f = fixture({ children });
+    await assert.rejects(f.change(), error => {
+      assert.equal(error.status, 409);
+      assert.match(error.message, reason);
+      assert.doesNotMatch(error.message, /private-pin-value|private-note-value/);
+      return true;
+    });
+    assert.equal(f.calls.some(call => call.sql.startsWith('UPDATE')), false);
+  }
+});
+
+test('empty and complete default-only service rows allow transfer without deleting account settings', async () => {
+  const { DEFAULTS } = require('./movieSettingsDefaults.cjs');
+  for (const settings of [{}, DEFAULTS, { ...DEFAULTS, music_excluded: false, debrid_token: '' }]) {
+    const f = fixture({ children: { device_movie_settings: settings } });
+    assert.equal((await f.change()).transferred, true);
+    assert.equal(f.devices.get(1).device_uuid, 'new-uuid');
+    assert.equal(f.devices.get(1).plan_name, 'Premium');
+    assert.equal(f.account.adult_pin_enc, 'retained-pin');
+    assert.equal(f.calls.some(call => /DELETE FROM device_movie_settings|UPDATE device_movie_settings/.test(call.sql)), false);
+  }
+});
+
+test('custom service permissions, credentials, unknown fields and unreadable settings remain protected', async () => {
+  for (const settings of [{ enabled: true }, { anime_enabled: true }, { sports_enabled: true }, { music_access_enabled: true },
+    { live_tv_enabled: false }, { radio_enabled: false }, { music_excluded: true }, { debrid_token: 'private-token' },
+    { provider_accounts: { Torbox: { enabled: true, token: 'private-token' } } }, { new_entitlement: true },
+    { new_entitlement: false }, [], 'corrupt-ciphertext', Buffer.from('null').toString('base64')]) {
+    const f = fixture({ children: { device_movie_settings: settings } });
+    await assert.rejects(f.change(), error => {
+      assert.equal(error.status, 409);
+      assert.doesNotMatch(error.message, /private-token|corrupt-ciphertext/);
+      return true;
+    });
+    assert.equal(f.calls.some(call => call.sql.startsWith('UPDATE')), false);
+    assert.equal(f.devices.get(1).device_code, 'OLD123');
+    assert.equal(f.devices.get(2).device_code, 'NEW456');
+  }
+});
+
+test('missing service-settings table stays backward compatible but database failures abort the transfer', async () => {
+  const missing = fixture({ children: { device_movie_settings: Object.assign(new Error('missing'), { code: 'ER_NO_SUCH_TABLE' }) } });
+  assert.equal((await missing.change()).transferred, true);
+  const failed = fixture({ children: { device_movie_settings: new Error('database unavailable') } });
+  await assert.rejects(failed.change(), /database unavailable/);
+  assert.equal(failed.calls.some(call => call.sql.startsWith('UPDATE')), false);
 });
