@@ -23,7 +23,7 @@ function fixture({ target = {}, children = {}, failure = false } = {}) {
         const id = 3; devices.set(id, { id, device_uuid: params[0], device_code: params[1], status: 'pending', platform: params[2], model: params[3], app_version: params[4], reseller_admin_id: params[5] });
         return [{ insertId: id }];
       }
-      if (sql.startsWith('SELECT * FROM device_access')) return [[{ device_id: params[0], max_streams: 1, ...children.access }]];
+      if (sql.startsWith('SELECT * FROM device_access')) return [[{ device_id: params[0], activation_mode: 'provider', max_streams: 1, ...children.access }]];
       if (sql.startsWith('SELECT device_id FROM')) {
         const table = sql.match(/FROM (\w+)/)[1];
         if (children[table] instanceof Error) throw children[table];
@@ -92,9 +92,19 @@ test('configured or differently owned target devices are rejected without writes
     assert.equal(f.calls.some(call => call.sql.startsWith('UPDATE')), false);
   }
   for (const children of [{ access: { adult_pin_enc: 'pin' } }, { access: { expires_at: '2027-01-01' } }, { access: { max_streams: 2 } },
-    { access: { notes: 'Owned' } }, { device_upstream: true }, { analytics_events: true }, { device_movie_settings: true }]) {
+    { access: { notes: 'Owned' } }, { access: { activation_mode: 'playlist' } }, { access: { activation_mode: 'unknown' } },
+    { access: { max_streams: 0 } }, { access: { future_entitlement: true } },
+    { device_upstream: true }, { analytics_events: true }, { device_movie_settings: true }]) {
     const f = fixture({ children }); await assert.rejects(f.change(), { status: 409 });
     assert.equal(f.calls.some(call => call.sql.startsWith('UPDATE')), false);
+  }
+});
+test('fresh registration activation defaults are not account configuration; legacy rows also transfer', async () => {
+  for (const activation_mode of ['provider', '', null, undefined]) {
+    const f = fixture({ children: { access: { activation_mode, max_streams: '1', expires_at: null, notes: '', updated_at: '2026-12-27' } } });
+    assert.equal((await f.change()).transferred, true);
+    assert.equal(f.devices.get(1).device_uuid, 'new-uuid');
+    assert.equal(f.account.adult_pin_enc, 'retained-pin');
   }
 });
 test('a failed identity swap rolls back both devices and always releases the connection', async () => {

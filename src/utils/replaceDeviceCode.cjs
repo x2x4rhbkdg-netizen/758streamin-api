@@ -17,8 +17,10 @@ async function assertUnusedPending(connection, target, source) {
     throw fail('That code belongs to a configured device. Choose a fresh pending device code.', 409);
   }
   const [access] = await connection.execute('SELECT * FROM device_access WHERE device_id=? FOR UPDATE', [target.id]);
-  if (access.some(row => Number(row.max_streams || 1) !== 1 || Object.entries(row).some(([key, value]) =>
-    !['device_id', 'max_streams', 'updated_at'].includes(key) && value != null && value !== '' && value !== false && value !== 0))) {
+  // Registration creates provider-mode access rows even before an account is configured.
+  if (access.some(row => (row.activation_mode != null && !['', 'provider'].includes(row.activation_mode)) ||
+    Number(row.max_streams ?? 1) !== 1 || Object.entries(row).some(([key, value]) =>
+    !['device_id', 'activation_mode', 'max_streams', 'updated_at'].includes(key) && value != null && value !== '' && value !== false && value !== 0))) {
     throw fail('That pending device already has account settings. Choose an unused code.', 409);
   }
   for (const table of ['device_upstream', 'analytics_events', 'device_movie_settings']) {

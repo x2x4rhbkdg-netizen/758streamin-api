@@ -19,7 +19,7 @@ function fixture() {
       calls.push({ sql, params });
       if (sql.startsWith('SELECT * FROM device_code_transfers')) { assert.match(sql, /delete_after<=UTC_TIMESTAMP\(\)/); return [[...jobs.values()].filter(job => job.due)]; }
       if (sql.startsWith('SELECT * FROM devices')) return [[devices.get(params[0])].filter(Boolean)];
-      if (sql.startsWith('SELECT * FROM device_access')) return [[{ device_id: params[0], max_streams: 1 }]];
+      if (sql.startsWith('SELECT * FROM device_access')) return [[{ device_id: params[0], activation_mode: 'provider', max_streams: 1 }]];
       if (sql.startsWith('SELECT device_id FROM')) return [[]];
       if (sql.startsWith('DELETE FROM devices')) { if (fail) throw new Error('database failed'); devices.delete(params[0]); return [{ affectedRows: 1 }]; }
       if (sql.startsWith('DELETE FROM device_code_transfers')) { jobs.delete(params[0]); return [{}]; }
