@@ -96,6 +96,24 @@ Errors:
 - 500: `internal error`
 
 ## Catalog
+
+Each worker shares the full live lineup and category metadata between Home,
+live category, live content and live list requests for the same provider URL,
+username and password. Device authorization and credential resolution still
+run on every request. Playback and EPG requests retain their own behavior.
+
+Listings are fresh for 90 seconds. On temporary network failures, throttling
+or upstream 5xx outages, the worker can reuse the last successful result
+until it is five minutes old. It waits 10 seconds before refreshing that
+result again. Empty responses and access denials do not trigger stale
+fallback. Without a saved list, a failed live category metadata lookup gets
+one retry before Home falls back to its other rails.
+
+The in-memory cache holds up to 200 entries and 32 MiB of serialized data per
+worker. A restart clears it. Look for `[catalog] upstream` warnings with
+`action`, `status`, `elapsedMs` and `result` (for example `stale` or `retry`).
+These diagnostics omit account identifiers, provider URLs and response bodies.
+
 ### GET /v1/catalog/home
 Returns home rails (Trending, New, Live Now, Categories).
 

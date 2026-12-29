@@ -7,8 +7,11 @@ const { env } = require("../config/env.cjs");
 const { getDeviceUpstream } = require("../utils/upstreamAuth.cjs");
 const { buildXuiPlayerApiUrls, fetchJsonWithFallback } = require("../utils/xui.cjs");
 const { sendInternalError } = require("../utils/errorResponse.cjs");
+const { createLiveCatalog } = require("../utils/liveCatalog.cjs");
 
 const router = Router();
+const liveCatalog = createLiveCatalog({ fetchXuiJson });
+
 function inferLiveCategoryType(category) {
   const name = String(category?.category_name ?? category?.name ?? "").toLowerCase();
   if (name.includes("radio")) return "radio";
@@ -58,19 +61,20 @@ async function fetchXuiJson(upstream, action, params = {}) {
     return url.toString();
   });
 
-  return fetchJsonWithFallback(
-    requestUrls,
-    { method: "GET", headers: { "User-Agent": "streamin-api/1.0" } },
-    { timeoutMs: env.XUI_REQUEST_TIMEOUT_MS }
-  );
-}
-
-async function fetchOptionalXuiJson(upstream, action, params = {}) {
   try {
-    return await fetchXuiJson(upstream, action, params);
-  } catch (err) {
-    console.warn("[catalog] optional upstream action failed:", action || "default", err?.status || "", err?.message || err);
-    return [];
+    return await fetchJsonWithFallback(
+      requestUrls,
+      { method: "GET", headers: { "User-Agent": "streamin-api/1.0" } },
+      { timeoutMs: env.XUI_REQUEST_TIMEOUT_MS }
+    );
+  } catch (error) {
+    // sendInternalError otherwise logs the entire XUI error, including its URL.
+    if (!error.status || error.status === 500) {
+      throw Object.assign(new Error("upstream failed"), {
+        status: error.status, code: error.cause?.code || error.code, name: error.name,
+      });
+    }
+    throw error;
   }
 }
 
@@ -102,12 +106,12 @@ router.get("/catalog/home", authJwt, async (req, res) => {
 
     const limit = parseLimit(req.query.limit, 20);
 
-    const liveStreams = await fetchXuiJson(upstream, "get_live_streams");
+    const liveStreams = await liveCatalog.streams(upstream);
     const [vodStreams, liveCats, vodCats, seriesCats] = await Promise.all([
-      fetchOptionalXuiJson(upstream, "get_vod_streams"),
-      fetchOptionalXuiJson(upstream, "get_live_categories"),
-      fetchOptionalXuiJson(upstream, "get_vod_categories"),
-      fetchOptionalXuiJson(upstream, "get_series_categories"),
+      liveCatalog.optional(upstream, "get_vod_streams"),
+      liveCatalog.optional(upstream, "get_live_categories"),
+      liveCatalog.optional(upstream, "get_vod_categories"),
+      liveCatalog.optional(upstream, "get_series_categories"),
     ]);
 
     const liveList = asArray(liveStreams).slice(0, limit);
@@ -182,7 +186,9 @@ router.get("/catalog/category/:id", authJwt, async (req, res) => {
       const action = typeMap[t];
       if (!action) continue;
 
-      const data = await fetchXuiJson(upstream, action, { category_id: categoryId });
+      const data = t === "live"
+        ? await liveCatalog.category(upstream, categoryId)
+        : await fetchXuiJson(upstream, action, { category_id: categoryId });
       const items = asArray(data).slice(0, limit);
       if (items.length) {
         return res.json({ category_id: categoryId, type: t, items });
@@ -279,7 +285,7 @@ router.get("/content/:id", authJwt, async (req, res) => {
       }
 
       if (t === "live") {
-        const streams = await fetchXuiJson(upstream, "get_live_streams");
+        const streams = await liveCatalog.streams(upstream);
         const match = asArray(streams).find(
           (item) => String(item.stream_id || "") === contentId
         );
@@ -289,9 +295,7 @@ router.get("/content/:id", authJwt, async (req, res) => {
           let related = [];
 
           if (categoryId) {
-            const live = await fetchXuiJson(upstream, "get_live_streams", {
-              category_id: categoryId,
-            });
+            const live = await liveCatalog.category(upstream, String(categoryId));
             related = asArray(live)
               .filter((item) => String(item.stream_id || "") !== contentId)
               .slice(0, relatedLimit);
@@ -330,7 +334,7 @@ router.get("/live", authJwt, async (req, res) => {
     if (!upstream) return;
 
     const limit = parseLimit(req.query.limit, 200);
-    const streams = await fetchXuiJson(upstream, "get_live_streams");
+    const streams = await liveCatalog.streams(upstream);
     return res.json({ live: asArray(streams).slice(0, limit) });
   } catch (err) {
     const status = err?.status || 500;
