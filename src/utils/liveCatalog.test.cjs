@@ -157,3 +157,21 @@ test('a provider denial on category lookup invalidates the saved lineup', async 
   await assert.rejects(catalog.category(account,'99'),{status:403});
   await assert.rejects(catalog.streams(account),{status:403});
 });
+
+test('live membership duplicates keep the direct row in first position and distinct same-name feeds', async () => {
+  const shared = {stream_id:254, name:'BBC Earth', category_id:'14', category_ids:[3,14], epg_channel_id:'other'};
+  const variant = {...shared, stream_id:255};
+  const direct = {...shared, stream_id:'254', category_id:'3', epg_channel_id:'local'};
+  const {catalog,state} = fixture();
+  state.streams = [shared, variant, direct, direct];
+  assert.deepEqual(await catalog.category(account,'3'),[direct,variant]);
+  assert.deepEqual(await catalog.category(account,'14'),[shared,variant]);
+  assert.deepEqual(await catalog.category(account,'3'),[direct,variant]);
+  assert.equal((await catalog.streams(account)).length,4);
+  assert.equal(state.calls.length,1);
+});
+
+test('provider category fallback also removes repeated stream IDs', async () => {
+  const {catalog} = fixture({fetchXuiJson:async (_,action,params) => params ? [rows[0],rows[0],rows[2]] : []});
+  assert.deepEqual(await catalog.category(account,'4'),[rows[0],rows[2]]);
+});

@@ -24,6 +24,22 @@ function belongsTo(row, id) {
   return Array.isArray(row.category_ids) && row.category_ids.some(value => String(value) === id);
 }
 
+// Deduplicate only after membership filtering. One stream can legitimately
+// appear in several categories. Preserve provider order and the matching EPG.
+function categoryRows(rows, id) {
+  if (!Array.isArray(rows)) return rows;
+  const unique = new Map();
+  for (const row of rows) {
+    const key = String(row?.stream_id ?? '').trim();
+    if (!key) continue;
+    const prior = unique.get(key);
+    if (!prior || (String(row.category_id) === id && String(prior.category_id) !== id)) {
+      unique.set(key, row);
+    }
+  }
+  return Array.from(unique.values());
+}
+
 // Called only after authJwt and a fresh device_upstream lookup. Never cache
 // authorization decisions, playback tokens or a device's choice of provider.
 function createLiveCatalog({ fetchXuiJson, now = Date.now, warn = console.warn,
@@ -131,7 +147,7 @@ function createLiveCatalog({ fetchXuiJson, now = Date.now, warn = console.warn,
     try {
       const rows = await streams(upstream);
       const matches = rows.filter(row => belongsTo(row, id));
-      if (matches.length) return matches;
+      if (matches.length) return categoryRows(matches, id);
     } catch (error) {
       // A provider may require a category parameter. Never fan out on a
       // transient failure or try another endpoint after a denial.
@@ -142,7 +158,7 @@ function createLiveCatalog({ fetchXuiJson, now = Date.now, warn = console.warn,
     return together(JSON.stringify([owner, LIVE, id]), async () => {
       const started = now();
       try {
-        return await fetchXuiJson(upstream, LIVE, { category_id: id });
+        return categoryRows(await fetchXuiJson(upstream, LIVE, { category_id: id }), id);
       } catch (error) {
         if (error.status === 401 || error.status === 403) forgetLive(owner);
         report(LIVE, error, started, 'category_failed');
