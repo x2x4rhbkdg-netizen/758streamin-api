@@ -572,18 +572,19 @@ async function fetchXuiJson(upstream, action, params = {}) {
 
   playbackLogging.stage('source_lookup');
   playbackLogging.target(requestUrls[0]);
-  const startedAt = hlsUpstreamDiagnostics.now();
-  try {
-    return await fetchJsonWithFallback(
-      requestUrls,
-      { method: "GET", headers: { "User-Agent": "streamin-api/1.0" } },
-      { timeoutMs: env.XUI_REQUEST_TIMEOUT_MS }
-    );
-  } catch (err) {
-    hlsUpstreamDiagnostics.failure(err, { startedAt, targetUrl: err?.url || requestUrls[0],
-      timeoutMs: env.XUI_REQUEST_TIMEOUT_MS });
-    throw err;
-  }
+  return hlsRead(async timeoutMs => {
+    const startedAt = hlsUpstreamDiagnostics.now();
+    try {
+      return await fetchJsonWithFallback(
+        requestUrls,
+        { method: "GET", headers: { "User-Agent": "streamin-api/1.0" } },
+        { timeoutMs }
+      );
+    } catch (err) {
+      hlsUpstreamDiagnostics.failure(err, { startedAt, targetUrl: err?.url || requestUrls[0], timeoutMs });
+      throw err;
+    }
+  }, env.XUI_REQUEST_TIMEOUT_MS, null, requestUrls.length === 1);
 }
 
 async function resolveLiveDirectSource(upstream, streamId, options = {}) {
@@ -902,6 +903,11 @@ function pickStableEmbeddedVariant(variants, caps) {
 }
 
 async function fetchTextWithResolvedUrl(urls, init = {}, options = {}) {
+  const single = !Array.isArray(urls) || urls.length === 1;
+  return hlsRead(timeoutMs => readManifest(urls, init, { ...options, timeoutMs }), options.timeoutMs, null, single);
+}
+
+async function readManifest(urls, init, options) {
   playbackLogging.stage(options.stage || 'manifest');
   const list = Array.isArray(urls) ? urls.filter(Boolean) : [urls].filter(Boolean);
   if (!list.length) throw new Error("No upstream URL candidates");
@@ -953,17 +959,52 @@ async function fetchTextWithResolvedUrl(urls, init = {}, options = {}) {
   throw lastErr || new Error("upstream failed");
 }
 
+// Only retry idempotent upstream reads, never authentication or a partial delivery.
+async function hlsRead(load, timeoutMs, output, retry = true) {
+  const deadline = Date.now() + (Number(timeoutMs) || 12000);
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await load(attempt ? Math.max(1, deadline - Date.now()) : timeoutMs);
+    } catch (err) {
+      const code = err?.cause?.code || err?.code;
+      const timeout = err?.name === "TimeoutError" || err?.name === "AbortError" ||
+        ["ETIMEDOUT", "UND_ERR_CONNECT_TIMEOUT", "UND_ERR_HEADERS_TIMEOUT", "UND_ERR_BODY_TIMEOUT"].includes(code);
+      const network = !err.status && (timeout || ["ECONNRESET", "ECONNREFUSED", "EAI_AGAIN",
+        "ENOTFOUND", "ENETUNREACH", "EHOSTUNREACH", "EPIPE", "UND_ERR_SOCKET", "ERR_STREAM_PREMATURE_CLOSE"].includes(code));
+      const temporary = network || (err.message === "upstream failed" && [500,502,503,504].includes(err.status)) ||
+        err.message === "incomplete playback asset response";
+      if (retry && !attempt && temporary && !output?.headersSent && !output?.destroyed && deadline - Date.now() > 1000) {
+        await new Promise(resolve => setTimeout(resolve, 250 + Math.floor(Math.random() * 250)));
+        if (!output?.destroyed) continue;
+      }
+      if (network) throw Object.assign(new Error(timeout ? "upstream timed out" : "upstream connection failed"),
+        { name: err.name, status: timeout ? 504 : 502 });
+      throw err;
+    }
+  }
+}
+
 async function fetchBinaryWithResolvedUrl(url, init = {}, options = {}) {
   playbackLogging.stage(classifyPlaybackAssetKind(url));
   playbackLogging.target(url);
-  const startedAt = hlsUpstreamDiagnostics.now();
-  let destination = url;
+  const output = options.output;
+  const controller = new AbortController();
+  const cancel = () => controller.abort();
+  output?.once("close", cancel);
   try {
-    return await readPlaybackAsset(url, init, { ...options,
-      onDestination: value => { destination = value; playbackLogging.target(value); } });
-  } catch (err) {
-    hlsUpstreamDiagnostics.failure(err, { startedAt, targetUrl: destination, timeoutMs: options.timeoutMs });
-    throw err;
+    return await hlsRead(async timeoutMs => {
+      const startedAt = hlsUpstreamDiagnostics.now();
+      let destination = url;
+      try {
+        return await readPlaybackAsset(url, { ...init, signal: controller.signal }, { ...options, timeoutMs,
+          onDestination: value => { destination = value; playbackLogging.target(value); } });
+      } catch (err) {
+        if (!output?.destroyed) hlsUpstreamDiagnostics.failure(err, { startedAt, targetUrl: destination, timeoutMs });
+        throw err;
+      }
+    }, options.timeoutMs, output);
+  } finally {
+    output?.removeListener("close", cancel);
   }
 }
 
@@ -1503,8 +1544,10 @@ router.get("/playback/hls-asset", async (req, res) => {
       },
     }, {
       timeoutMs: env.XUI_REQUEST_TIMEOUT_MS,
+      output: payload.type === "live" ? res : undefined,
     });
 
+    if (asset.streamed) return;
     res.setHeader("Cache-Control", "no-store");
 
     if (isM3uManifest(asset.url, asset.contentType)) {
@@ -1536,6 +1579,7 @@ router.get("/playback/hls-asset", async (req, res) => {
     res.setHeader("Content-Type", asset.contentType || inferContentType(asset.url));
     return res.status(asset.status || 200).send(asset.buffer);
   } catch (err) {
+    if (res.destroyed || res.headersSent) return res.destroy();
     logPlaybackDebug("hls_asset_error", {
       token: hashPlaybackToken(String(req.query.token || "")),
       message: err?.message || String(err || ""),
@@ -1658,9 +1702,11 @@ router.get("/playback/embedded-hls-asset", async (req, res) => {
       headers: { "User-Agent": "streamin-api/1.0" },
     }, {
       timeoutMs: env.XUI_REQUEST_TIMEOUT_MS,
+      output: payload.type === "live" ? res : undefined,
       allowedOrigins: legacyAssetOrigins(upstream.upstream_base_url),
     });
 
+    if (asset.streamed) return;
     res.setHeader("Cache-Control", "no-store");
 
     if (isM3uManifest(asset.url, asset.contentType)) {
@@ -1673,6 +1719,7 @@ router.get("/playback/embedded-hls-asset", async (req, res) => {
     res.setHeader("Content-Type", asset.contentType || inferContentType(asset.url));
     return res.send(asset.buffer);
   } catch (err) {
+    if (res.destroyed || res.headersSent) return res.destroy();
     if (err?.status) {
       res.setHeader('Cache-Control', 'no-store');
       return res.status(err.status).json({ error: err.message || "playback failed", ...(err.playbackCode ? { code: err.playbackCode } : {}) });

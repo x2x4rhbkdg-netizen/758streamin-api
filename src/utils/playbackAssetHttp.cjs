@@ -100,6 +100,26 @@ function createPlaybackAssetReader({ lookup = dns.lookup, requestHttp = http.get
             response.destroy(); reject(failure('unsupported playback asset encoding', 502)); return;
           }
           const stop = error => { response.destroy(); decoder?.destroy(); request.destroy(); reject(error); };
+          // Only forward length-bounded transport streams. Manifests still need
+          // rewriting, and compressed, ranged and unknown assets stay buffered.
+          const out = options.output;
+          const length = Number(response.headers['content-length']);
+          if (out && !decoder && status === 200 && !init.headers?.Range &&
+              Number.isSafeInteger(length) && length > 0 && length <= maxBytes &&
+              /[.]ts$/i.test(url.pathname) && /^video\/mp2t(?:;|$)/i.test(response.headers['content-type'] || '')) {
+            response.on('error', reject);
+            response.once('aborted', () => reject(failure('incomplete playback asset response', 502)));
+            response.once('readable', () => {
+              if (response.destroyed || out.destroyed || controller.signal.aborted) return;
+              out.setHeader('Cache-Control', 'no-store');
+              out.setHeader('Content-Type', 'video/mp2t');
+              out.setHeader('Content-Length', length);
+              if (response.headers['accept-ranges']) out.setHeader('Accept-Ranges', response.headers['accept-ranges']);
+              response.once('end', () => resolve({ streamed: true }));
+              response.pipe(out);
+            });
+            return;
+          }
           let received = 0, decoded = 0;
           response.on('error', error => { decoder?.destroy(); reject(error); });
           response.on('aborted', () => stop(failure('incomplete playback asset response', 502)));

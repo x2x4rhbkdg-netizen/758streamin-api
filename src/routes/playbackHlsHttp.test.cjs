@@ -43,6 +43,7 @@ async function createUpstream(t) {
   const server = http.createServer((req, res) => {
     requests.push({ path: req.url, headers: req.headers });
     const spec = responses.get(req.url);
+    if (typeof spec === "function") return spec(req, res);
     if (!spec) { res.writeHead(404); res.end("missing fixture"); return; }
     if (spec.redirect) { res.writeHead(302, { Location: spec.redirect }); res.end(); return; }
     const body = Buffer.isBuffer(spec.body) ? spec.body : Buffer.from(spec.body);
@@ -182,7 +183,7 @@ test('embedded asset redirect failures identify the destination and preserve pla
   const attempt = a.state.logs.find(log => log.tag === '[hls-upstream-failure]');
   const final = a.state.logs.find(log => log.event === 'request_complete');
   assert.equal(attempt.stage, 'segment_ts'); assert.equal(final.stream_id, '100');
-  assert.equal(attempt.request_id, final.request_id); assert.equal(final.failed_attempts, 1);
+  assert.equal(attempt.request_id, final.request_id); assert.equal(final.failed_attempts, 2);
   assert.doesNotMatch(JSON.stringify(a.state.logs), /PRIVATE|broken\.ts|asset\.ts|upstream\.example/);
 });
 
@@ -430,4 +431,54 @@ test("Embedded assets reject unapproved origins, redirects, private hosts and un
   const web = await createWorker(t, upstream, "web");
   assert.equal((await fetch(`${web.base}/v1/playback/embedded-hls?token=${token}`)).status, 404);
   assert.equal((await fetch(`${web.base}/v1/playback/embedded-hls-asset?token=${token}&url=${encodeURIComponent(`${ORIGIN}/a.ts`)}`)).status, 404);
+});
+
+test('temporary live manifest and segment failures retry once before delivery', async t => {
+  const { upstream, a, token } = await fixture(t);
+  const original = upstream.responses.get(ROOT);
+  upstream.responses.set(ROOT, (_req, res) => {
+    upstream.responses.set(ROOT, original);
+    res.writeHead(503).end();
+  });
+  const link = onWorker(mediaLinks(await playlist(a, token))[0], a);
+  let calls = 0;
+  upstream.responses.set(SEGMENT_PATH, (req, res) => {
+    if (++calls === 1) return req.socket.destroy();
+    res.writeHead(200, {'content-type':'video/mp2t','content-length':SEGMENT.length});
+    res.end(SEGMENT);
+  });
+  const response = await fetch(link);
+  assert.deepEqual(Buffer.from(await response.arrayBuffer()), SEGMENT);
+  assert.equal(calls,2);
+  assert.equal(upstream.requests.length,4);
+});
+
+test('live segments stream before completion and preserve bytes', async t => {
+  const { upstream, a, token } = await fixture(t);
+  const link = onWorker(mediaLinks(await playlist(a, token))[0], a);
+  let finish;
+  upstream.responses.set(SEGMENT_PATH, (_req, res) => {
+    res.writeHead(200, {'content-type':'video/mp2t','content-length':SEGMENT.length});
+    res.write(SEGMENT.subarray(0,2));
+    finish = () => res.end(SEGMENT.subarray(2));
+  });
+  const response = await fetch(link);
+  assert.equal(response.status,200);
+  assert.equal(response.headers.get('cache-control'),'no-store');
+  const reader = response.body.getReader();
+  const first = await reader.read();
+  assert.deepEqual(Buffer.from(first.value), SEGMENT.subarray(0,2));
+  finish();
+  assert.deepEqual(Buffer.from((await reader.read()).value), SEGMENT.subarray(2));
+});
+
+test('connection resets return 502 after one retry and denials never retry', async t => {
+  const { upstream, a, token } = await fixture(t);
+  const link = onWorker(mediaLinks(await playlist(a, token))[0], a);
+  upstream.responses.set(SEGMENT_PATH, req => req.socket.destroy());
+  assert.equal((await fetch(link)).status,502);
+  assert.equal(a.state.assetRequests.length,2);
+  upstream.responses.set(SEGMENT_PATH, {status:403,body:'private'});
+  assert.equal((await fetch(link)).status,403);
+  assert.equal(a.state.assetRequests.length,3);
 });
