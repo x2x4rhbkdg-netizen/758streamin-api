@@ -37,11 +37,11 @@ function fixture(overrides = {}) {
     lookup: async () => ({ available: {} }),
     resolve: async (_settings, input) => { calls.push(input); return { provider: 'Torbox', protectedPlaybackUrl: 'https://cdn.example/file.mp4?key=private' }; },
     ...overrides });
-  async function invoke(action, body = {}, device = 1) {
+  async function invoke(action, body = {}, device = 1, bearer = 'session-a') {
     const route = router.stack.find((entry) => entry.route?.path === `/adult/${action}`).route;
     const res = { code: 200, headers: {}, set(key, value) { this.headers[key] = value; return this; },
       status(code) { this.code = code; return this; }, json(body) { this.body = body; return this; } };
-    await route.stack.at(-1).handle({ body, device: { device_id: device } }, res);
+    await route.stack.at(-1).handle({ body, headers: { authorization: bearer }, device: { device_id: device, exp: 7201 } }, res);
     return res;
   }
   const unlock = async (device = 1) => (await invoke('unlock', { pin: '1234', age_confirmed: true }, device)).body.unlock_token;
@@ -277,4 +277,28 @@ test('unmapped series sources fail instead of choosing an arbitrary episode', as
   const source_token = f.tokens.issue('source', 1, { fingerprint: 'pin-one', age_confirmed: true, item: { addon_id: 'adult', addon_version: addonVersion(f.settings.stremio_addons[0]), type: 'series' }, source: { hash: 'a'.repeat(40) } });
   assert.equal((await f.invoke('resolve', { unlock_token, source_token })).code, 409);
   assert.equal(f.calls.length, 0);
+});
+
+test('PIN proof is not an unlock, visits survive an hour but not session changes or revocation', async () => {
+  const f = fixture();
+  assert.equal((await f.invoke('pin', {pin:'0000'})).code, 403);
+  const {pin_ticket} = (await f.invoke('pin', {pin:'1234'})).body;
+  assert.ok(pin_ticket);
+  assert.equal((await f.invoke('catalogs', {unlock_token:pin_ticket})).code, 403);
+  assert.equal((await f.invoke('unlock', {pin_ticket})).code, 403);
+  const accept = {pin_ticket, age_confirmed:true};
+  assert.equal((await f.invoke('unlock', accept, 1, 'session-b')).code, 403);
+  const {unlock_token} = (await f.invoke('unlock', accept)).body;
+  const {item_token} = (await f.invoke('catalog', {unlock_token})).body.items[0];
+  const {source_token} = (await f.invoke('sources', {unlock_token,item_token})).body.sources[0];
+  f.advance(3600000);
+  for (const [action, data] of [['catalogs',{}],['details',{item_token}],['resolve',{source_token}]]) {
+    assert.equal((await f.invoke(action, {unlock_token,...data})).code, 200);
+  }
+  assert.equal((await f.invoke('catalogs', {unlock_token}, 1, 'session-b')).code, 403);
+  f.settings.adult_enabled = false;
+  assert.equal((await f.invoke('catalogs', {unlock_token})).code, 403);
+  f.settings.adult_enabled = true;
+  f.advance(3600000);
+  assert.equal((await f.invoke('catalogs', {unlock_token})).code, 403);
 });

@@ -26,12 +26,25 @@ function createAdultRouter({ auth = authJwt, readSettings = readMovieSettings, r
     if (record.count >= max || !map.has(device) && map.size >= 10000) throw fail('Too many requests. Try again shortly.', 429);
     record.count++; map.set(device, record);
   }
+  // The verified bearer bounds a visit. Never return or log the bearer itself.
+  function sessionId(req) {
+    const bearer = req.headers?.authorization;
+    if (!bearer || !Number.isFinite(req.device.exp) || req.device.exp * 1000 <= now()) throw fail('Device session expired', 401);
+    return crypto.createHash('sha256').update(bearer).digest('hex');
+  }
   function capability(req, purpose, token) {
     const value = tokens().read(token, purpose, req.device.device_id);
     if (value.fingerprint !== req.adultPin.fingerprint || value.age_confirmed !== true) throw fail('Confirm you are 18 or older and unlock Adult Content again', 403);
+    if (value.session && value.session !== sessionId(req)) throw fail('Device session changed', 403);
+    if (purpose === 'unlock') req.adultVisit = value.session;
     return value;
   }
   function issue(req, purpose, data, ttl) {
+    if (req.adultVisit && ['unlock', 'item', 'source'].includes(purpose)) {
+      ttl = req.device.exp * 1000 - now();
+      if (ttl <= 0) throw fail('Device session expired', 401);
+      data = { ...data, session: req.adultVisit };
+    }
     return tokens().issue(purpose, req.device.device_id, { ...data, fingerprint: req.adultPin.fingerprint, age_confirmed: true }, ttl);
   }
   const historyKey = item => hash(`${item.addon_id}:${item.type}:${item.id}:${item.season ?? ''}:${item.episode ?? ''}`);
@@ -67,7 +80,7 @@ function createAdultRouter({ auth = authJwt, readSettings = readMovieSettings, r
         if (active.has(device) || active.size >= 8) throw fail('Adult requests are busy. Try again shortly.', 429);
         active.add(device); reserved = true;
         rate(requests, device, 60, 60000);
-        if (path === 'unlock') rate(attempts, device, 5, 5 * 60000);
+        if (path === 'pin' || (path === 'unlock' && !req.body?.pin_ticket)) rate(attempts, device, 5, 5 * 60000);
         stage('pin_configuration');
         req.adultPin = await readPin(device);
         if (!req.adultPin) throw fail('Set a parental PIN before opening Adult Content', 409);
@@ -79,12 +92,28 @@ function createAdultRouter({ auth = authJwt, readSettings = readMovieSettings, r
       } finally { if (reserved) active.delete(device); }
     });
   }
-  route('unlock', async (req) => {
-    if (req.body?.age_confirmed !== true) throw fail('Confirm you are 18 or older before opening Adult Content', 403);
+  function verifyPin(req) {
     const pin = typeof req.body?.pin === 'string' ? req.body.pin : '';
     const stored = String(req.adultPin.pin);
     if (!/^\d{4}$/.test(pin) || Buffer.byteLength(stored) !== 4 ||
       !crypto.timingSafeEqual(Buffer.from(pin), Buffer.from(stored))) throw fail('Invalid parental PIN', 403);
+  }
+  route('pin', async req => {
+    verifyPin(req);
+    const session = sessionId(req);
+    return { pin_ticket: tokens().issue('pin', req.device.device_id,
+      { session, fingerprint: req.adultPin.fingerprint }, req.device.exp * 1000 - now()) };
+  }, false);
+  route('unlock', async req => {
+    if (req.body?.age_confirmed !== true) throw fail('Confirm you are 18 or older before opening Adult Content', 403);
+    if (req.body?.pin_ticket) {
+      const ticket = tokens().read(req.body.pin_ticket, 'pin', req.device.device_id);
+      if (ticket.session !== sessionId(req) || ticket.fingerprint !== req.adultPin.fingerprint) throw fail('Verify your PIN again', 403);
+      req.adultVisit = ticket.session;
+    } else {
+      // Older apps submit both fields together and retain the legacy lifetime.
+      verifyPin(req);
+    }
     return { unlock_token: issue(req, 'unlock', {}) };
   }, false);
   route('catalogs', async (req) => {
