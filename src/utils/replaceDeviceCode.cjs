@@ -74,7 +74,8 @@ async function replaceDeviceCode({ db, admin, code, newCode, encrypt = value => 
     if (target) {
       const sourceIdentity = identity(source), targetIdentity = identity(target);
       // Swap identities, not accounts: the old hardware becomes the unused pending registration.
-      await connection.execute('UPDATE devices SET device_uuid=?, device_code=? WHERE id=?', [randomUUID(), `MOVE${randomBytes(12).toString('hex').toUpperCase()}`, source.id]);
+      // Legacy databases have six-character code columns; collisions abort and roll back the swap.
+      await connection.execute('UPDATE devices SET device_uuid=?, device_code=? WHERE id=?', [randomUUID(), randomBytes(3).toString('hex').toUpperCase(), source.id]);
       await writeIdentity(connection, target.id, sourceIdentity);
       await writeIdentity(connection, source.id, targetIdentity);
       retainedId = target.id; retainedUuid = sourceIdentity[0];

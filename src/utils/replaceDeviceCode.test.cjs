@@ -1,7 +1,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const { normalizeDeviceCode, replaceDeviceCode } = require('./replaceDeviceCode.cjs');
-function fixture({ target = {}, children = {}, failure = false } = {}) {
+function fixture({ target = {}, children = {}, failure = false, maxCodeLength = 32, stagingCollision = false } = {}) {
   const devices = new Map([
     [1, { id: 1, device_code: 'OLD123', device_uuid: 'old-uuid', status: 'active', reseller_admin_id: 2, customer_name: 'Customer', plan_name: 'Premium', platform: 'android', model: 'Old TV' }],
     [2, { id: 2, device_code: 'NEW456', device_uuid: 'new-uuid', status: 'pending', reseller_admin_id: null, platform: 'android', model: 'New TV', ...target }],
@@ -37,6 +37,9 @@ function fixture({ target = {}, children = {}, failure = false } = {}) {
       }
       if (sql.startsWith('UPDATE devices')) {
         const id = params.at(-1), row = devices.get(id);
+        const nextCode = params.length === 2 ? params[0] : params[1];
+        if (nextCode.length > maxCodeLength) throw Object.assign(new Error("Data too long for column 'device_code' at row 1"), { code: 'ER_DATA_TOO_LONG' });
+        if (stagingCollision && params.length === 3) throw Object.assign(new Error('Duplicate staging code'), { code: 'ER_DUP_ENTRY' });
         if (failure && params.length === 7 && id === 1) throw new Error('write failed');
         if (params.length === 2) row.device_code = params[0];
         else if (params.length === 3) { row.device_uuid = params[0]; row.device_code = params[1]; }
@@ -75,6 +78,26 @@ test('fresh pending identity transfers to the existing account without deleting 
   assert.match(f.calls.find(call => call.sql.startsWith('INSERT INTO device_code_transfers')).sql, /INTERVAL 24 HOUR/);
   assert.equal(JSON.parse(Buffer.from(f.jobs.get(2)[4], 'base64').toString()).customer_name, 'Customer');
   assert.equal(f.committed, true); assert.equal(f.released, true);
+});
+test('identity swaps fit legacy six-character device-code columns', async () => {
+  const f = fixture({ maxCodeLength: 6 });
+  const result = await f.change();
+  assert.equal(result.transferred, true);
+  assert.equal(f.devices.get(1).device_code, 'NEW456');
+  assert.equal(f.devices.get(2).device_code, 'OLD123');
+  const staging = f.calls.find(call => call.sql.startsWith('UPDATE devices') && call.params.length === 3);
+  assert.match(staging.params[1], /^[A-Z0-9]{6}$/);
+  assert.equal(f.committed, true);
+});
+test('a temporary identity collision rolls back instead of overwriting another registration', async () => {
+  const f = fixture({ maxCodeLength: 6, stagingCollision: true });
+  await assert.rejects(f.change(), { status: 409 });
+  assert.equal(f.devices.get(1).device_code, 'OLD123');
+  assert.equal(f.devices.get(2).device_code, 'NEW456');
+  assert.equal(f.devices.get(1).device_uuid, 'old-uuid');
+  assert.equal(f.committed, false);
+  assert.equal(f.released, true);
+  assert.equal(f.jobs.size, 0);
 });
 test('unused code renames only the existing record; unchanged code is a no-op', async () => {
   const f = fixture(); await f.change('FREE789');
