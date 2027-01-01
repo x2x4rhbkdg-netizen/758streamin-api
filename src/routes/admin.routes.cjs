@@ -24,7 +24,8 @@ const extractWhmcsPlanName = whmcsReminderRoutes.extractWhmcsPlanName;
 const { syncWhmcsPlanAccess } = require('../utils/whmcsPlanAccess.cjs');
 
 const router = Router();
-const { activitySection, visibleActivity } = require('../utils/currentActivity.cjs');
+const { playbackTimeline } = require('../utils/playbackTimeline.cjs');
+const { activitySection, visibleActivity, privateActivity } = require('../utils/currentActivity.cjs');
 router.use(require('./adminThePornDb.routes.cjs').createThePornDbAdminRouter({
   authenticate: adminAuth, authorize: requireSuperAdmin, readSettings: readGlobalMovieSettings,
 }));
@@ -1225,14 +1226,20 @@ router.get("/analytics/streams", adminAuth, async (req, res) => {
 
     const { start, end } = buildAnalyticsWindow({ days, from, to });
 
+    const timeline = req.query.view === 'events';
+    const cursor = String(req.query.before || '');
+    if (timeline && cursor && !/^[1-9][0-9]{0,19}$/.test(cursor)) {
+      return res.status(400).json({error: 'Invalid event cursor'});
+    }
+    // Compare in the same database time zone as the NOW() used on insert.
     const whereParts = [
-      "ae.event_type='time_watched'",
-      "ae.duration_seconds >= 60",
-      "ae.content_id IS NOT NULL",
-      "ae.created_at >= ?",
-      "ae.created_at <= ?"
+      "ae.created_at >= FROM_UNIXTIME(?)",
+      "ae.created_at <= FROM_UNIXTIME(?)"
     ];
-    const params = [toMysqlDatetime(start), toMysqlDatetime(end)];
+    const params = [start.getTime() / 1000, end.getTime() / 1000];
+    if (!timeline) {
+      whereParts.push("ae.event_type='time_watched'", "ae.duration_seconds >= 60", "ae.content_id IS NOT NULL");
+    }
 
     if (req.admin?.role !== "super_admin") {
       whereParts.push("d.reseller_admin_id=?");
@@ -1255,6 +1262,11 @@ router.get("/analytics/streams", adminAuth, async (req, res) => {
 
     const where = `WHERE ${whereParts.join(" AND ")}`;
 
+    if (timeline) {
+      const page = await playbackTimeline(pool, where, params, cursor, getAnalyticsRowContentName);
+      return res.json({...page, window_start: start.toISOString(), window_end: end.toISOString()});
+    }
+
     const [rows] = await pool.execute(
       `
       SELECT
@@ -1267,7 +1279,7 @@ router.get("/analytics/streams", adminAuth, async (req, res) => {
         ae.position_seconds,
         ae.duration_seconds,
         ae.meta_json,
-        ae.created_at
+        UNIX_TIMESTAMP(ae.created_at) * 1000 AS created_ms
       FROM analytics_events ae
       JOIN devices d ON d.id = ae.device_id
       ${where}
@@ -1277,7 +1289,10 @@ router.get("/analytics/streams", adminAuth, async (req, res) => {
       params
     );
 
-    const summary = buildAnalyticsSummaryFromRows(rows, {
+    const visible = rows.filter(row => !privateActivity(row)).map(row => ({
+      ...row, created_at: new Date(Number(row.created_ms))
+    }));
+    const summary = buildAnalyticsSummaryFromRows(visible, {
       limit,
       playLimit,
       start,
